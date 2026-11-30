@@ -23,8 +23,8 @@ use crate::attacks::{
 use crate::bitboard::Bitboard;
 use crate::misc::prng_step;
 use crate::movegen::{GenType, MoveList};
+use crate::notation;
 use crate::types::*;
-use crate::uci;
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -779,7 +779,7 @@ impl Position {
         let ep = if ep == Square::NONE {
             "-".to_string()
         } else {
-            uci::square(ep)
+            notation::square(ep)
         };
         let full_move = 1 + (self.game_ply - i32::from(self.side_to_move == Color::BLACK)) / 2;
         s + &format!(" {ep} {} {full_move}", self.st().rule50)
@@ -1947,7 +1947,7 @@ impl fmt::Display for Position {
             self.key()
         )?;
         for s in self.checkers() {
-            write!(f, "{} ", uci::square(s))?;
+            write!(f, "{} ", notation::square(s))?;
         }
         Ok(())
     }
@@ -1970,7 +1970,7 @@ mod tests {
         MoveList::new(pos, GenType::Legal)
             .iter()
             .copied()
-            .find(|&m| uci::format_move(m, pos.is_chess960()) == uci_move)
+            .find(|&m| notation::format_move(m, pos.is_chess960()) == uci_move)
             .unwrap_or_else(|| panic!("{uci_move} is not legal in {}", pos.fen()))
     }
 

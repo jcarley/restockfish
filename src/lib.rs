@@ -6,11 +6,14 @@
 
 pub mod attacks;
 pub mod bitboard;
+pub mod engine;
 pub mod misc;
 pub mod movegen;
 #[cfg(test)]
 mod movegen_crosscheck;
+pub mod notation;
 pub mod perft;
 pub mod position;
 pub mod types;
 pub mod uci;
+pub mod ucioption;

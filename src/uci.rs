@@ -2,71 +2,449 @@
 // Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS file)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! UCI text formatting. Partial port of Stockfish `uci.cpp` (`UCIEngine::square`,
-//! `UCIEngine::move`); the UCI protocol loop itself is not ported yet.
+//! The UCI protocol front end. Port of Stockfish `uci.h` / `uci.cpp`.
+//!
+//! Not ported yet: search output (`info ... score`, WDL), `bench`/`speedtest`, `eval`
+//! and `export_net` — they need the search and NNUE. Until search exists, `go` replies
+//! with the first legal move.
 
-use crate::types::{File, Move, MoveType, Square};
+use std::io::{BufRead, Write};
 
-/// Square in coordinate notation, e.g. `"e4"`.
-pub fn square(s: Square) -> String {
-    let f = (b'a' + s.file().0) as char;
-    let r = (b'1' + s.rank().0) as char;
-    format!("{f}{r}")
+use crate::engine::{Engine, Limits};
+use crate::notation::format_move;
+use crate::position::START_FEN;
+use crate::types::Color;
+
+/// Engine name and version as reported by `uci` (C++ `engine_version_info`).
+pub const ENGINE_VERSION: &str = "Stockfish 19";
+pub const ENGINE_AUTHOR: &str = "the Stockfish developers (see AUTHORS file)";
+
+const HELP: &str = "\nStockfish is a powerful chess engine for playing and analyzing.\
+\nIt is released as free software licensed under the GNU GPLv3 License.\
+\nStockfish is normally used with a graphical user interface (GUI) and implements\
+\nthe Universal Chess Interface (UCI) protocol to communicate with a GUI, an API, etc.\
+\nFor any further information, visit https://github.com/official-stockfish/Stockfish#readme\
+\nor read the corresponding README.md and Copying.txt files distributed along with this program.\n";
+
+/// Compiler description printed by the `compiler` command (C++ `compiler_info`).
+pub fn compiler_info() -> String {
+    format!(
+        "\nCompiled by                : {}\
+         \nCompilation architecture   : {}\
+         \nCompilation settings       : {}bit{}\n",
+        env!("RESTOCKFISH_RUSTC_VERSION"),
+        std::env::consts::ARCH,
+        usize::BITS,
+        if cfg!(debug_assertions) { " DEBUG" } else { "" },
+    )
 }
 
-/// Move in UCI long algebraic notation, e.g. `"e2e4"`, `"e7e8q"`.
-///
-/// Castling is encoded internally as "king captures own rook"; in standard chess it is
-/// printed as the king's two-square move (`e1g1`), in Chess960 as king-to-rook (`e1h1`).
-pub fn format_move(m: Move, chess960: bool) -> String {
-    if m == Move::NONE {
-        return "(none)".to_string();
-    }
-    if m == Move::NULL {
-        return "0000".to_string();
+/// Parses the arguments of a `go` command. On a missing or non-numeric argument,
+/// returns the offending keyword (C++ treats it as a critical error).
+pub fn parse_limits(args: &str) -> Result<Limits, String> {
+    let mut limits = Limits::default();
+    let mut tokens = args.split_whitespace();
+
+    fn num<T: std::str::FromStr>(
+        tokens: &mut std::str::SplitWhitespace,
+        key: &str,
+    ) -> Result<T, String> {
+        tokens
+            .next()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| key.to_string())
     }
 
-    let from = m.from_sq();
-    let mut to = m.to_sq();
+    let (white, black) = (Color::WHITE.index(), Color::BLACK.index());
+    while let Some(token) = tokens.next() {
+        match token {
+            // Must be the last command on the line.
+            "searchmoves" => {
+                limits.searchmoves = tokens.by_ref().map(str::to_ascii_lowercase).collect();
+            }
+            "wtime" => limits.time[white] = num(&mut tokens, token)?,
+            "btime" => limits.time[black] = num(&mut tokens, token)?,
+            "winc" => limits.inc[white] = num(&mut tokens, token)?,
+            "binc" => limits.inc[black] = num(&mut tokens, token)?,
+            "movestogo" => limits.movestogo = num(&mut tokens, token)?,
+            "depth" => limits.depth = num(&mut tokens, token)?,
+            "nodes" => {
+                // Like C++ `>>` into an unsigned integer, a negative count wraps
+                // (so `nodes -1` means "no practical limit").
+                let n: i128 = num(&mut tokens, token)?;
+                if n.unsigned_abs() > u128::from(u64::MAX) {
+                    return Err(token.to_string());
+                }
+                limits.nodes = n as u64; // two's-complement wrap for negatives
+            }
+            "movetime" => limits.movetime = num(&mut tokens, token)?,
+            "mate" => limits.mate = num(&mut tokens, token)?,
+            "perft" => limits.perft = num(&mut tokens, token)?,
+            "infinite" => limits.infinite = true,
+            "ponder" => limits.ponder_mode = true,
+            _ => {}
+        }
+    }
+    Ok(limits)
+}
 
-    if m.type_of() == MoveType::Castling && !chess960 {
-        let file = if to > from { File::G } else { File::C };
-        to = Square::new(file, from.rank());
+/// Whether the command loop should keep going after a command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Quit,
+    /// A critical error was reported; the process should exit with this code.
+    Exit(i32),
+}
+
+/// The UCI command interpreter (C++ `UCIEngine`), writing responses to `out`.
+pub struct UciEngine<W: Write> {
+    engine: Engine,
+    out: W,
+}
+
+impl<W: Write> UciEngine<W> {
+    pub fn new(out: W) -> UciEngine<W> {
+        UciEngine {
+            engine: Engine::new(),
+            out,
+        }
     }
 
-    let mut s = square(from) + &square(to);
-    if m.type_of() == MoveType::Promotion {
-        s.push(b" pnbrqk"[m.promotion_type().index()] as char);
+    /// Prints the startup banner, then runs the command loop. With command-line `args`,
+    /// executes them as a single command and returns; otherwise reads commands from
+    /// `input` until `quit` or EOF. Returns the process exit code.
+    pub fn run(&mut self, args: &[String], mut input: impl BufRead) -> i32 {
+        // C++ main() prints this before anything else.
+        self.line(&format!("{ENGINE_VERSION} by {ENGINE_AUTHOR}"));
+        let _ = self.out.flush();
+
+        if !args.is_empty() {
+            // Like C++, each argument is followed by a space.
+            let cmd: String = args.iter().map(|a| format!("{a} ")).collect();
+            return match self.execute(&cmd) {
+                Flow::Exit(code) => code,
+                Flow::Continue | Flow::Quit => 0,
+            };
+        }
+
+        let mut buf = Vec::new();
+        loop {
+            // Lines are read as bytes, like C++ getline: invalid UTF-8 is replaced
+            // rather than ending the session. EOF (or a read error) means quit.
+            buf.clear();
+            let cmd = match input.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => "quit".to_string(),
+                Ok(_) => {
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                }
+            };
+            match self.execute(&cmd) {
+                Flow::Continue => {}
+                Flow::Quit => return 0,
+                Flow::Exit(code) => return code,
+            }
+        }
     }
-    s
+
+    /// Executes one command line.
+    pub fn execute(&mut self, cmd: &str) -> Flow {
+        let (token, rest) = match cmd.trim_start().split_once(char::is_whitespace) {
+            Some((t, r)) => (t, r),
+            None => (cmd.trim(), ""),
+        };
+
+        let result = match token {
+            "quit" => {
+                let _ = self.out.flush();
+                return Flow::Quit;
+            }
+            // Nothing to stop or switch from pondering until search exists.
+            "stop" | "ponderhit" => Ok(()),
+            "uci" => {
+                let options = self.engine.options().to_string();
+                self.line(&format!(
+                    "id name {ENGINE_VERSION}\nid author {ENGINE_AUTHOR}\n{options}"
+                ));
+                self.line("uciok");
+                Ok(())
+            }
+            "setoption" => {
+                if let Some(msg) = self.engine.setoption(rest) {
+                    self.line(&msg);
+                }
+                Ok(())
+            }
+            "go" => {
+                self.info_string("Using 1 thread");
+                self.go(rest)
+            }
+            "position" => self.position(rest),
+            "ucinewgame" => {
+                self.engine.search_clear();
+                Ok(())
+            }
+            "isready" => {
+                self.line("readyok");
+                Ok(())
+            }
+            "flip" => self.engine.flip().map_err(|e| e.0),
+            "d" => {
+                let board = self.engine.position().to_string();
+                self.line(&board);
+                Ok(())
+            }
+            "compiler" => {
+                self.line(&compiler_info());
+                Ok(())
+            }
+            "eval" | "bench" | "speedtest" | "export_net" => {
+                self.info_string(&format!("{token} is not implemented yet"));
+                Ok(())
+            }
+            "--help" | "help" | "--license" | "license" => {
+                self.line(HELP);
+                Ok(())
+            }
+            t if t.is_empty() || t.starts_with('#') => Ok(()),
+            _ => {
+                self.line(&format!(
+                    "Unknown command: '{cmd}'. Type help for more information."
+                ));
+                Ok(())
+            }
+        };
+
+        let flow = match result {
+            Ok(()) => Flow::Continue,
+            Err(reason) => {
+                // Unrecoverable (C++ terminate_on_critical_error); the process exits.
+                self.line(&format!(
+                    "info string CRITICAL ERROR: Command `{cmd}` failed. Reason: {reason}\n"
+                ));
+                Flow::Exit(1)
+            }
+        };
+        let _ = self.out.flush();
+        flow
+    }
+
+    fn go(&mut self, args: &str) -> Result<(), String> {
+        let limits =
+            parse_limits(args).map_err(|token| format!("Invalid argument for '{token}'"))?;
+
+        if limits.perft != 0 {
+            let per_move = self.engine.perft(limits.perft).map_err(|e| e.0)?;
+            let nodes: u64 = per_move.iter().map(|(_, n)| n).sum();
+            for (m, n) in per_move {
+                self.line(&format!("{m}: {n}"));
+            }
+            self.line(&format!("\nNodes searched: {nodes}\n"));
+            return Ok(());
+        }
+
+        self.info_string("search is not implemented yet; playing the first legal move");
+        let m = self.engine.go(&limits);
+        let chess960 = self.engine.position().is_chess960();
+        self.line(&format!("bestmove {}", format_move(m, chess960)));
+        Ok(())
+    }
+
+    /// `position (startpos | fen <fen>) [moves <m1> <m2> ...]`
+    fn position(&mut self, args: &str) -> Result<(), String> {
+        let mut tokens = args.split_whitespace();
+        let fen = match tokens.next() {
+            Some("startpos") => {
+                tokens.next(); // the "moves" token, if any
+                START_FEN.to_string()
+            }
+            Some("fen") => {
+                let parts: Vec<&str> = tokens.by_ref().take_while(|&t| t != "moves").collect();
+                // C++ appends a space after each FEN token.
+                parts.iter().map(|p| format!("{p} ")).collect()
+            }
+            _ => return Ok(()),
+        };
+
+        let moves: Vec<&str> = tokens.collect();
+        self.engine.set_position(&fen, &moves).map_err(|e| e.0)
+    }
+
+    /// Prints each non-blank line of `s` as `info string <line>`.
+    fn info_string(&mut self, s: &str) {
+        for line in s.lines().filter(|l| !l.trim().is_empty()) {
+            self.line(&format!("info string {line}"));
+        }
+    }
+
+    fn line(&mut self, s: &str) {
+        // A closed stdout (e.g. the GUI went away) isn't worth crashing over.
+        let _ = writeln!(self.out, "{s}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::PieceType;
+
+    const BANNER: &str = "Stockfish 19 by the Stockfish developers (see AUTHORS file)\n";
+
+    /// Output after the startup banner (which is checked), and the exit code.
+    fn run_bytes(script: &[u8], args: &[&str]) -> (String, i32) {
+        let mut uci = UciEngine::new(Vec::new());
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let code = uci.run(&args, script);
+        let out = String::from_utf8(uci.out).unwrap();
+        let rest = out
+            .strip_prefix(BANNER)
+            .expect("output starts with the banner");
+        (rest.to_string(), code)
+    }
+
+    fn run_script(script: &str) -> (String, i32) {
+        run_bytes(script.as_bytes(), &[])
+    }
 
     #[test]
-    fn formatting() {
-        assert_eq!(square(Square::A1), "a1");
-        assert_eq!(square(Square::H8), "h8");
+    fn go_argument_parsing() {
+        let l = parse_limits("wtime 300000 btime 290000 winc 2000 binc 2000 movestogo 40").unwrap();
         assert_eq!(
-            format_move(Move::new(Square::E2, Square::E4), false),
-            "e2e4"
+            (l.time, l.inc, l.movestogo),
+            ([300000, 290000], [2000, 2000], 40)
+        );
+        assert!(l.use_time_management());
+
+        let l =
+            parse_limits("depth 12 nodes 5000000 mate 3 movetime 1000 infinite ponder").unwrap();
+        assert_eq!(
+            (l.depth, l.nodes, l.mate, l.movetime),
+            (12, 5000000, 3, 1000)
+        );
+        assert!(l.infinite && l.ponder_mode && !l.use_time_management());
+
+        let l = parse_limits("depth 5 searchmoves E2E4 d2d4").unwrap();
+        assert_eq!(l.searchmoves, ["e2e4", "d2d4"]);
+
+        assert_eq!(parse_limits("depth").unwrap_err(), "depth");
+        assert_eq!(parse_limits("wtime abc").unwrap_err(), "wtime");
+        assert_eq!(parse_limits("bogus 7 perft 2").unwrap().perft, 2);
+
+        // Negative node counts wrap like C++ `>>` into u64; out-of-range is an error.
+        assert_eq!(parse_limits("nodes -1").unwrap().nodes, u64::MAX);
+        assert_eq!(
+            parse_limits("nodes 18446744073709551615").unwrap().nodes,
+            u64::MAX
         );
         assert_eq!(
-            format_move(
-                Move::make_promotion(Square::E7, Square::E8, PieceType::KNIGHT),
-                false
-            ),
-            "e7e8n"
+            parse_limits("nodes 18446744073709551616").unwrap_err(),
+            "nodes"
         );
-        let oo = Move::make(MoveType::Castling, Square::E1, Square::H1);
-        assert_eq!(format_move(oo, false), "e1g1");
-        assert_eq!(format_move(oo, true), "e1h1");
-        let ooo = Move::make(MoveType::Castling, Square::E8, Square::A8);
-        assert_eq!(format_move(ooo, false), "e8c8");
-        assert_eq!(format_move(Move::NONE, false), "(none)");
-        assert_eq!(format_move(Move::NULL, false), "0000");
+    }
+
+    #[test]
+    fn handshake_and_option_listing() {
+        let (out, code) = run_script("uci\nisready\nquit\n");
+        assert_eq!(code, 0);
+        assert!(out.starts_with(
+            "id name Stockfish 19\nid author the Stockfish developers (see AUTHORS file)\n\
+             \noption name Debug Log File type string default <empty>\n"
+        ));
+        assert!(out.ends_with(
+            "option name EvalFile type string default nn-1a298aa575a0.nnue\nuciok\nreadyok\n"
+        ));
+    }
+
+    #[test]
+    fn position_and_perft() {
+        let (out, _) = run_script("position startpos moves e2e4 e7e5\ngo perft 1\n");
+        assert!(out.contains("g1f3: 1\n"));
+        assert!(out.ends_with("\nNodes searched: 29\n\n"));
+
+        let (out, _) = run_script(
+            "position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1\n\
+             go perft 2\n",
+        );
+        assert!(out.contains("e1g1: 43\n"));
+        assert!(out.contains("Nodes searched: 2039\n"));
+    }
+
+    #[test]
+    fn chess960_perft_uses_king_takes_rook_notation() {
+        let (out, _) = run_script(
+            "setoption name UCI_Chess960 value true\n\
+             position fen r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1\ngo perft 1\n",
+        );
+        assert!(out.contains("e1h1: 1\n") && out.contains("e1a1: 1\n"));
+        assert!(!out.contains("e1g1"));
+    }
+
+    #[test]
+    fn go_plays_first_legal_move() {
+        let (out, _) = run_script("position startpos\ngo depth 5\n");
+        assert!(out.contains("info string search is not implemented yet"));
+        assert!(out.ends_with("bestmove a2a3\n"));
+
+        let (out, _) = run_script("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1\ngo\n");
+        assert!(out.ends_with("bestmove (none)\n"));
+    }
+
+    #[test]
+    fn critical_errors_exit() {
+        let (out, code) = run_script("position startpos moves e2e5\nisready\n");
+        assert_eq!(code, 1);
+        assert_eq!(
+            out,
+            "info string CRITICAL ERROR: Command `position startpos moves e2e5` failed. \
+             Reason: Illegal move: e2e5\n\n"
+        );
+
+        let (out, code) = run_script("position fen 8/8/8 w - - 0 1\n");
+        assert_eq!(code, 1);
+        assert!(out.contains("Reason: Invalid FEN."));
+
+        let (out, code) = run_script("go depth\n");
+        assert_eq!(code, 1);
+        assert!(out.contains("Reason: Invalid argument for 'depth'"));
+    }
+
+    #[test]
+    fn misc_commands() {
+        let (out, _) = run_script("d\n");
+        assert!(out.contains("Fen: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+
+        let (out, _) = run_script("position startpos moves e2e4\nflip\nd\n");
+        assert!(out.contains("Fen: rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+
+        let (out, _) = run_script("setoption name Nope value 3\nfoo bar\n# comment\n\neval\n");
+        assert_eq!(
+            out,
+            "No such option: Nope\n\
+             Unknown command: 'foo bar'. Type help for more information.\n\
+             info string eval is not implemented yet\n"
+        );
+    }
+
+    #[test]
+    fn one_shot_command_line() {
+        let (out, code) = run_bytes(b"isready\n", &["go", "perft", "2"]);
+        assert_eq!(code, 0);
+        assert!(out.ends_with("\nNodes searched: 400\n\n"));
+        assert!(
+            !out.contains("readyok"),
+            "stdin is ignored in one-shot mode"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_input_does_not_end_the_session() {
+        let (out, code) = run_bytes(
+            b"setoption name Debug Log File value caf\xe9\nisready\n",
+            &[],
+        );
+        assert_eq!(code, 0);
+        assert_eq!(out, "readyok\n");
     }
 }

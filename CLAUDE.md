@@ -26,8 +26,12 @@ Ported so far (each Rust module names its C++ source in its doc comment):
 - `misc.rs` ← `PRNG` from `misc.h`
 - `position.rs` ← `position.h/.cpp` (no NNUE dirty tracking, TT/history prefetch, tablebase `Display` lines, or endgame-code `set()`)
 - `movegen.rs` ← `movegen.h/.cpp` (portable path; `ExtMove` deferred to the move-picker port)
-- `perft.rs` ← `perft.h`; `uci.rs` ← move/square formatting from `uci.cpp`
-- `main.rs`: `restockfish perft <depth> [--chess960] [fen]` prints a per-move divide in Stockfish's `go perft` format
+- `perft.rs` ← `perft.h`
+- `notation.rs` ← `UCIEngine::square/move/to_move` from `uci.cpp`: UCI move/square notation, a leaf module used by `position`, `engine` and `uci`
+- `uci.rs` ← `uci.h/.cpp`: startup banner (from `main.cpp`), command loop, `go`/`position` parsing. Not yet: search `info` output/score formatting, `bench`, `speedtest`, `eval`, `export_net`
+- `ucioption.rs` ← `ucioption.h/.cpp`; `engine.rs` ← the non-search parts of `engine.h/.cpp` (position, options, perft) plus `Limits` (C++ `Search::LimitsType`)
+- `main.rs` ← `main.cpp`: no args = UCI loop on stdin; args = one command (`restockfish go perft 5`, `restockfish d`). Identifies as `Stockfish 19` (the C++ `version`), like the original
+- `build.rs` records the rustc version for the `compiler` command
 
 ### Porting conventions
 - C++ enums with arithmetic (`Square`, `Piece`, `PieceType`, `Color`, `File`, `Rank`, `Direction`, `CastlingRights`, `Bound`) are `#[repr(transparent)]` newtypes with associated consts (`Square::E4`, `PieceType::KNIGHT`); `Bitboard(u64)` likewise, with `&`/`|`/`^` overloads against `Square`. `Value`/`Depth`/`Key` stay plain type aliases.
@@ -42,6 +46,12 @@ Ported so far (each Rust module names its C++ source in its doc comment):
 - `put_piece`/`remove_piece`/`swap_piece` are `pub(crate)`: they leave keys and check info stale, so outside code must go through `do_move`/`from_fen`.
 - FEN whitespace uses `is_space` (C `isspace`, which includes `\x0B`), not `u8::is_ascii_whitespace`.
 - C++ `<Color, GenType>` templates become `const` generic `u8` params in `movegen.rs` (enum const generics are unstable).
+- UCI options have no `on_change` closures (they'd capture the engine): `OptionsMap::set` returns `SetOutcome`, and `Engine::setoption` applies side effects by option name. All 19 Stockfish options are registered with exact names/defaults/ranges; only `UCI_Chess960` has an effect so far.
+- Until search is ported, `go` (non-perft) answers with the first legal move after an `info string` notice.
+- Command handlers return `Result<(), String>`; `UciEngine::execute` turns an `Err` into the C++ `CRITICAL ERROR` line and `Flow::Exit(1)`.
+- Format a move with the `is_chess960()` flag of the position that produced it (`UCI_Chess960` only takes effect when a position is set up, as in C++).
+- **Search port must first reshape the UCI/engine boundary** (deferred from the UCI review): a shared, `Send` line-at-a-time output handle instead of `UciEngine` owning `W` (and `main` passing `io::stdout()`, not a lock); `Engine::go` taking info/bestmove callbacks plus `stop`, `ponderhit`, `wait_for_search_finished` (called before `setoption`/`position`/`ucinewgame`/`isready`, as in C++); a typed settings snapshot instead of `options.get("...")`; `go perft` off the UCI thread.
+- `UciEngine<W: Write>` takes its output writer and `run(args, input)` takes any `BufRead`, so tests drive it in-memory; `tests/uci.rs` runs the real binary.
 - `gen` is a reserved keyword in edition 2024 — use `gen_type`.
 - Magic search must keep the C++ 64-bit seeds and epoch logic; tests assert table sizes `0x1480`/`0x19000` and exhaustively check magic lookups against the slow `sliding_attack`.
 
@@ -55,7 +65,8 @@ cargo test                  # run all tests
 cargo test <name_substring> # run tests whose name matches
 cargo test <name> -- --exact --nocapture   # one exact test, show stdout
 cargo test --release -- --ignored           # deep perft + movegen cross-check (seconds in release, very slow in debug)
-cargo run --release -- perft 5 [--chess960] [fen]   # perft divide
+cargo run --release -- go perft 5                    # one-shot UCI command (perft divide from startpos)
+printf 'position fen <fen>\ngo perft 4\n' | cargo run --release   # perft from any position
 cargo clippy --all-targets -- -D warnings  # lint
 cargo fmt                   # format (cargo fmt --check in CI-style checks)
 ```

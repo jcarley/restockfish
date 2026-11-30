@@ -1,0 +1,275 @@
+// Restockfish, a Rust port of Stockfish, a UCI chess playing engine derived from Glaurung 2.1
+// Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS file)
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The engine facade the UCI layer talks to. Partial port of Stockfish `engine.h` /
+//! `engine.cpp`: position handling, options and perft. Search, threads, the
+//! transposition table, NNUE and tablebases aren't ported yet; their options are
+//! registered with Stockfish's names, defaults and ranges but only store a value.
+
+use crate::movegen::{GenType, MoveList};
+use crate::notation;
+use crate::perft::divide;
+use crate::position::{Position, PositionSetError};
+use crate::types::{Color, Depth, MAX_MOVES, Move};
+use crate::ucioption::{OptionsMap, SetOutcome, UciOption};
+
+/// Maximum `Hash` size in MiB (64-bit builds).
+pub const MAX_HASH_MB: i32 = 33_554_432;
+
+/// Default NNUE network file name (C++ `EvalFileDefaultName`).
+pub const EVAL_FILE_DEFAULT_NAME: &str = "nn-1a298aa575a0.nnue";
+
+/// `UCI_Elo` range (C++ `Search::Skill::LowestElo/HighestElo`).
+pub const LOWEST_ELO: i32 = 1320;
+pub const HIGHEST_ELO: i32 = 3190;
+
+/// Maximum `Threads`: at least 1024, or 4 per hardware thread.
+pub fn max_threads() -> i32 {
+    let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
+    1024.max(4 * hw as i32)
+}
+
+/// Search limits from a UCI `go` command (C++ `Search::LimitsType`). Times are in
+/// milliseconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Restrict the search to these moves (UCI strings, lowercased).
+    pub searchmoves: Vec<String>,
+    pub time: [i64; Color::NB],
+    pub inc: [i64; Color::NB],
+    pub movestogo: i32,
+    pub depth: i32,
+    pub nodes: u64,
+    pub movetime: i64,
+    pub mate: i32,
+    pub perft: i32,
+    pub infinite: bool,
+    pub ponder_mode: bool,
+}
+
+impl Limits {
+    pub fn use_time_management(&self) -> bool {
+        self.time[Color::WHITE.index()] != 0 || self.time[Color::BLACK.index()] != 0
+    }
+}
+
+pub struct Engine {
+    pos: Position,
+    options: OptionsMap,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Engine::new()
+    }
+}
+
+impl Engine {
+    pub fn new() -> Engine {
+        let mut options = OptionsMap::new();
+        options.add("Debug Log File", UciOption::string(""));
+        options.add("NumaPolicy", UciOption::string("auto"));
+        options.add("Threads", UciOption::spin(1, 1, max_threads()));
+        options.add("Hash", UciOption::spin(16, 1, MAX_HASH_MB));
+        options.add("Clear Hash", UciOption::button());
+        options.add("Ponder", UciOption::check(false));
+        options.add("MultiPV", UciOption::spin(1, 1, MAX_MOVES as i32));
+        options.add("Skill Level", UciOption::spin(20, 0, 20));
+        options.add("Move Overhead", UciOption::spin(10, 0, 5000));
+        options.add("nodestime", UciOption::spin(0, 0, 10000));
+        options.add("UCI_Chess960", UciOption::check(false));
+        options.add("UCI_LimitStrength", UciOption::check(false));
+        options.add(
+            "UCI_Elo",
+            UciOption::spin(LOWEST_ELO, LOWEST_ELO, HIGHEST_ELO),
+        );
+        options.add("UCI_ShowWDL", UciOption::check(false));
+        options.add("SyzygyPath", UciOption::string(""));
+        options.add("SyzygyProbeDepth", UciOption::spin(1, 1, 100));
+        options.add("Syzygy50MoveRule", UciOption::check(true));
+        options.add("SyzygyProbeLimit", UciOption::spin(7, 0, 7));
+        options.add("EvalFile", UciOption::string(EVAL_FILE_DEFAULT_NAME));
+
+        Engine {
+            pos: Position::startpos(),
+            options,
+        }
+    }
+
+    pub fn options(&self) -> &OptionsMap {
+        &self.options
+    }
+
+    /// The `UCI_Chess960` setting, applied when a position is set up. Moves are always
+    /// formatted with the flag of the position that produced them.
+    pub fn chess960(&self) -> bool {
+        self.options.get("UCI_Chess960").as_bool()
+    }
+
+    /// Handles the arguments of a UCI `setoption` command. Returns a message for the
+    /// GUI, if any (C++ prints `No such option: <name>`).
+    pub fn setoption(&mut self, args: &str) -> Option<String> {
+        match self.options.setoption(args) {
+            SetOutcome::NoSuchOption(name) => Some(format!("No such option: {name}")),
+            // Side effects for Threads, Hash, Clear Hash, SyzygyPath, EvalFile, NumaPolicy
+            // and Debug Log File arrive with their subsystems.
+            SetOutcome::Changed(_) | SetOutcome::Rejected => None,
+        }
+    }
+
+    /// Sets the position from a FEN and a list of moves in UCI notation.
+    pub fn set_position(&mut self, fen: &str, moves: &[&str]) -> Result<(), PositionSetError> {
+        let mut pos = Position::from_fen(fen, self.chess960())?;
+        for mv in moves {
+            let m = notation::to_move(&pos, mv);
+            if m == Move::NONE {
+                return Err(PositionSetError(format!("Illegal move: {mv}")));
+            }
+            pos.do_move(m);
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    pub fn position(&self) -> &Position {
+        &self.pos
+    }
+
+    /// Mirrors the position with colors swapped (debug command). History is dropped.
+    pub fn flip(&mut self) -> Result<(), PositionSetError> {
+        self.pos = self.pos.flip()?;
+        Ok(())
+    }
+
+    /// Per-move perft counts for the current position, with each move already in UCI
+    /// notation. Like C++, the position is set up afresh from its FEN using the current
+    /// `UCI_Chess960` setting (which also decides the castling notation).
+    pub fn perft(&self, depth: Depth) -> Result<Vec<(String, u64)>, PositionSetError> {
+        let mut pos = Position::from_fen(&self.pos.fen(), self.chess960())?;
+        let chess960 = pos.is_chess960();
+        Ok(divide(&mut pos, depth)
+            .into_iter()
+            .map(|(m, n)| (notation::format_move(m, chess960), n))
+            .collect())
+    }
+
+    /// Placeholder until search is ported: the first legal move, or `Move::NONE` if
+    /// there is none (checkmate or stalemate).
+    pub fn go(&mut self, _limits: &Limits) -> Move {
+        MoveList::new(&self.pos, GenType::Legal)
+            .first()
+            .copied()
+            .unwrap_or(Move::NONE)
+    }
+
+    /// `ucinewgame` / `Clear Hash`: clears search state (nothing to clear yet).
+    pub fn search_clear(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::position::START_FEN;
+
+    #[test]
+    fn registers_stockfish_options_in_order() {
+        let e = Engine::new();
+        let listing = e.options().to_string();
+        let names: Vec<&str> = listing
+            .lines()
+            .skip(1)
+            .map(|l| {
+                l.trim_start_matches("option name ")
+                    .split(" type ")
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Debug Log File",
+                "NumaPolicy",
+                "Threads",
+                "Hash",
+                "Clear Hash",
+                "Ponder",
+                "MultiPV",
+                "Skill Level",
+                "Move Overhead",
+                "nodestime",
+                "UCI_Chess960",
+                "UCI_LimitStrength",
+                "UCI_Elo",
+                "UCI_ShowWDL",
+                "SyzygyPath",
+                "SyzygyProbeDepth",
+                "Syzygy50MoveRule",
+                "SyzygyProbeLimit",
+                "EvalFile",
+            ]
+        );
+        assert!(listing.contains("option name Hash type spin default 16 min 1 max 33554432"));
+        assert!(listing.contains("option name EvalFile type string default nn-1a298aa575a0.nnue"));
+    }
+
+    #[test]
+    fn set_position_applies_moves_and_rejects_illegal_ones() {
+        let mut e = Engine::new();
+        e.set_position(START_FEN, &["e2e4", "e7e5", "g1f3"])
+            .unwrap();
+        assert_eq!(
+            e.position().fen(),
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+        );
+
+        let err = e.set_position(START_FEN, &["e2e4", "e2e4"]).unwrap_err();
+        assert_eq!(err.0, "Illegal move: e2e4");
+        // A failed set_position leaves the previous position in place.
+        assert_eq!(
+            e.position().fen(),
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+        );
+    }
+
+    #[test]
+    fn chess960_option_controls_castling_notation() {
+        let mut e = Engine::new();
+        let fen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
+        e.set_position(fen, &["e1g1"]).unwrap();
+        assert!(
+            e.position()
+                .fen()
+                .starts_with("r3k2r/8/8/8/8/8/8/R4RK1 b kq")
+        );
+
+        assert_eq!(e.setoption("name UCI_Chess960 value true"), None);
+        assert!(
+            e.set_position(fen, &["e1g1"]).is_err(),
+            "960 castling is king-takes-rook"
+        );
+        e.set_position(fen, &["e1h1"]).unwrap();
+        assert!(
+            e.position()
+                .fen()
+                .starts_with("r3k2r/8/8/8/8/8/8/R4RK1 b ha")
+        );
+    }
+
+    #[test]
+    fn go_placeholder_and_unknown_options() {
+        let mut e = Engine::new();
+        assert_eq!(
+            notation::format_move(e.go(&Limits::default()), false),
+            "a2a3"
+        );
+        e.set_position("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", &[])
+            .unwrap();
+        assert_eq!(e.go(&Limits::default()), Move::NONE, "checkmated");
+        assert_eq!(
+            e.setoption("name Bogus value 1"),
+            Some("No such option: Bogus".into())
+        );
+    }
+}

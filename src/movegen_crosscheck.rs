@@ -13,9 +13,9 @@
 
 use crate::attacks::{attacks, between_bb, pawn_attacks};
 use crate::movegen::{GenType, MoveList};
+use crate::notation::format_move;
 use crate::position::Position;
 use crate::types::{CastlingRights, Color, Move, MoveType, Piece, PieceType, Rank, Square};
-use crate::uci::format_move;
 
 /// State tracked independently of `Position`: castling rights as (color, rook square)
 /// pairs, and the square a pawn just skipped over with a double push.
