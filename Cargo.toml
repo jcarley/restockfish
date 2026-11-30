@@ -1,0 +1,8 @@
+[package]
+name = "restockfish"
+version = "0.1.0"
+edition = "2024"
+description = "A Rust port of the Stockfish chess engine"
+license = "GPL-3.0-or-later"
+
+[dependencies]
