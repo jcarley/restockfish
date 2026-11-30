@@ -24,7 +24,8 @@ Ported so far (each Rust module names its C++ source in its doc comment):
 - `bitboard.rs` ← `bitboard.h/.cpp`
 - `attacks.rs` ← `attacks.h/.cpp` (magic bitboards only; ARM hyperbola and AVX2 paths not ported)
 - `misc.rs` ← `PRNG` from `misc.h`
-- `position.rs` ← `position.h/.cpp` (no NNUE dirty tracking, TT/history prefetch, tablebase `Display` lines, or endgame-code `set()`)
+- `position.rs` ← `position.h/.cpp` (no TT/history prefetch, tablebase `Display` lines, or endgame-code `set()`). NNUE dirty tracking: `do_move_dirty(m, gives_check, &mut Dirties)` records `DirtyPiece`, threat changes (`update_piece_threats`) and pawn bitboards; plain `do_move` skips it (`Option` plumbing through `*_dts` placement helpers), so perft cost is unchanged
+- `nnue/features/` ← `nnue/features/*`: `half_ka_v2_hm` (piece-square), `full_threats` (threats; lookup tables built at compile time from `attacks::PSEUDO_ATTACKS_TABLE`/`PAWN_ATTACKS_TABLE`), `pp_3wide` (pawn pairs, indexed after threats). NNUE port in progress: stage 1 of 5 (features + dirty tracking) done; next network loading, evaluation, accumulators, UCI wiring
 - `movegen.rs` ← `movegen.h/.cpp` (portable path; `ExtMove` deferred to the move-picker port)
 - `perft.rs` ← `perft.h`
 - `notation.rs` ← `UCIEngine::square/move/to_move` from `uci.cpp`: UCI move/square notation, a leaf module used by `position`, `engine` and `uci`
@@ -50,7 +51,7 @@ Ported so far (each Rust module names its C++ source in its doc comment):
 - Until search is ported, `go` (non-perft) answers with the first legal move after an `info string` notice.
 - Command handlers return `Result<(), String>`; `UciEngine::execute` turns an `Err` into the C++ `CRITICAL ERROR` line and `Flow::Exit(1)`.
 - Format a move with the `is_chess960()` flag of the position that produced it (`UCI_Chess960` only takes effect when a position is set up, as in C++).
-- **Search port must first reshape the UCI/engine boundary** (deferred from the UCI review): a shared, `Send` line-at-a-time output handle instead of `UciEngine` owning `W` (and `main` passing `io::stdout()`, not a lock); `Engine::go` taking info/bestmove callbacks plus `stop`, `ponderhit`, `wait_for_search_finished` (called before `setoption`/`position`/`ucinewgame`/`isready`, as in C++); a typed settings snapshot instead of `options.get("...")`; `go perft` off the UCI thread.
+- **Search port must first reshape the UCI/engine boundary** (deferred from the UCI review): a shared, `Send` line-at-a-time output handle instead of `UciEngine` owning `W` (and `main` passing `io::stdout()`, not a lock); `Engine::go` taking info/bestmove callbacks plus `stop`, `ponderhit`, `wait_for_search_finished` (called before `setoption` and `ucinewgame` only — C++ `isready` and `position` do *not* wait, since `go` snapshots the position); a typed settings snapshot instead of `options.get("...")`. `go perft` stays synchronous on the UCI thread, as in C++.
 - `UciEngine<W: Write>` takes its output writer and `run(args, input)` takes any `BufRead`, so tests drive it in-memory; `tests/uci.rs` runs the real binary.
 - `gen` is a reserved keyword in edition 2024 — use `gen_type`.
 - Magic search must keep the C++ 64-bit seeds and epoch logic; tests assert table sizes `0x1480`/`0x19000` and exhaustively check magic lookups against the slow `sliding_attack`.
@@ -74,8 +75,10 @@ cargo fmt                   # format (cargo fmt --check in CI-style checks)
 ### Verification
 - `tests/perft.rs`: node counts for the standard perft positions and Chess960 positions; shallow depths run by default, deep ones are `#[ignore]`d.
 - `src/movegen_crosscheck.rs` (test-only module inside the crate, since it uses the `pub(crate)` raw placement methods): compares `GenType::Legal` at every node against an independent brute-force generator (tracks castling rights and e.p. itself; applies moves by raw piece placement). Use it to localize perft mismatches.
+- `nnue/features/tests.rs`: oracle for dirty tracking — for every move, active features after == before − removed + added (multisets, both perspectives, all three feature sets), over tree walks and random games; plus color-flip symmetry and C++ dimension sizes. Mutation-tested (dropping discovered threats or the same-ray guard is caught).
 - `position.rs` tests check every incrementally updated key/field against a from-scratch `from_fen(fen())` after each move.
-- The reference Stockfish binary at `/Users/jcarley/Downloads/stockfish/stockfish-macos-universal` is quarantined by Gatekeeper and won't run until the user clears that.
+- Reference C++ engine: `/Users/jcarley/Downloads/stockfish/stockfish-macos-universal` (runs; quarantine cleared). Diff against it by piping the same UCI script into both binaries — `uci`, `d` (FEN/Key/Checkers) and `go perft` divides are verified identical. The local C++ toolchain is broken (missing libc++ headers), so C++ test harnesses can't be compiled.
+- NNUE net: `nn-1a298aa575a0.nnue` (99 MB, SHA-256 prefix verified) is in the repo root, gitignored. Re-download from `https://tests.stockfishchess.org/api/nn/nn-1a298aa575a0.nnue` if missing.
 
 ### Cross-platform release builds (Makefile)
 

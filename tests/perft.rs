@@ -64,10 +64,9 @@ const CHESS960: &[Case] = &[
         chess960: true,
         counts: &[21, 528, 12189, 326672, 8146062],
     },
-    // Depth 5 was not taken from the published table (the value recalled for it,
-    // 16374302, disagreed). 16253601 is confirmed by tests/movegen_crosscheck.rs, whose
-    // independent brute-force generator matches ours at every node to depth 4.
-    // TODO: confirm against the C++ engine's `go perft 5`.
+    // Depth 5 differs from the value recalled from the published table (16374302);
+    // 16253601 is confirmed by the C++ engine's `go perft 5` and by
+    // src/movegen_crosscheck.rs.
     Case {
         fen: "2nnrbkr/p1qppppp/8/1ppb4/6PP/3PP3/PPP2P2/BQNNRBKR w HEhe - 1 9",
         chess960: true,

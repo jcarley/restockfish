@@ -11,6 +11,7 @@ pub mod misc;
 pub mod movegen;
 #[cfg(test)]
 mod movegen_crosscheck;
+pub mod nnue;
 pub mod notation;
 pub mod perft;
 pub mod position;

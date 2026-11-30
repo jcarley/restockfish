@@ -627,6 +627,115 @@ impl Move {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Dirty-state tracking for NNUE incremental updates
+// ---------------------------------------------------------------------------
+
+/// What a move changed on the board, for NNUE piece-square features.
+///
+/// `remove_pc`/`add_pc` are meaningful only when the matching square isn't
+/// `Square::NONE`. For castling, `remove`/`add` describe the rook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyPiece {
+    /// The moving piece; never `Piece::NONE`.
+    pub pc: Piece,
+    pub from: Square,
+    /// `Square::NONE` for promotions (the pawn disappears; `add_*` holds the new piece).
+    pub to: Square,
+    pub remove_sq: Square,
+    pub add_sq: Square,
+    pub remove_pc: Piece,
+    pub add_pc: Piece,
+}
+
+impl Default for DirtyPiece {
+    fn default() -> Self {
+        DirtyPiece {
+            pc: Piece::NONE,
+            from: Square::NONE,
+            to: Square::NONE,
+            remove_sq: Square::NONE,
+            add_sq: Square::NONE,
+            remove_pc: Piece::NONE,
+            add_pc: Piece::NONE,
+        }
+    }
+}
+
+/// A threat (attacker on `pc_sq` attacking `threatened_pc` on `threatened_sq`) that a
+/// move added or removed, packed into 32 bits like the C++:
+/// `add << 31 | pc << 20 | threatened_pc << 16 | threatened_sq << 8 | pc_sq`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct DirtyThreat(u32);
+
+impl DirtyThreat {
+    pub const PC_SQ_OFFSET: u32 = 0;
+    pub const THREATENED_SQ_OFFSET: u32 = 8;
+    pub const THREATENED_PC_OFFSET: u32 = 16;
+    pub const PC_OFFSET: u32 = 20;
+
+    #[inline(always)]
+    pub fn new(
+        pc: Piece,
+        threatened_pc: Piece,
+        pc_sq: Square,
+        threatened_sq: Square,
+        add: bool,
+    ) -> Self {
+        DirtyThreat(
+            (u32::from(add) << 31)
+                | (u32::from(pc.0) << Self::PC_OFFSET)
+                | (u32::from(threatened_pc.0) << Self::THREATENED_PC_OFFSET)
+                | (u32::from(threatened_sq.0) << Self::THREATENED_SQ_OFFSET)
+                | (u32::from(pc_sq.0) << Self::PC_SQ_OFFSET),
+        )
+    }
+
+    pub fn pc(self) -> Piece {
+        Piece(((self.0 >> Self::PC_OFFSET) & 0xf) as u8)
+    }
+
+    pub fn threatened_pc(self) -> Piece {
+        Piece(((self.0 >> Self::THREATENED_PC_OFFSET) & 0xf) as u8)
+    }
+
+    pub fn threatened_sq(self) -> Square {
+        Square(((self.0 >> Self::THREATENED_SQ_OFFSET) & 0xff) as u8)
+    }
+
+    pub fn pc_sq(self) -> Square {
+        Square(((self.0 >> Self::PC_SQ_OFFSET) & 0xff) as u8)
+    }
+
+    pub fn add(self) -> bool {
+        self.0 >> 31 != 0
+    }
+
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Threats changed by one move. A non-castling move changes at most 80 threat
+/// features and castling at most 36; the C++ reserves 16 more for SIMD stores.
+pub type DirtyThreatList = crate::misc::ValueList<DirtyThreat, 96>;
+
+/// Pawn bitboards before and after a move, for the pawn-pair features.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyPawnPairs {
+    pub before: [crate::bitboard::Bitboard; Color::NB],
+    pub after: [crate::bitboard::Bitboard; Color::NB],
+}
+
+/// Everything NNUE needs to know about what a move changed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dirties {
+    pub dirty_piece: DirtyPiece,
+    pub dirty_threats: DirtyThreatList,
+    pub dirty_pawn_pairs: DirtyPawnPairs,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,6 +803,26 @@ mod tests {
 
         assert!(!Move::NONE.is_ok() && !Move::NULL.is_ok());
         assert!(!Move::NONE.is_some() && Move::NULL.is_some());
+    }
+
+    #[test]
+    fn dirty_threat_packing() {
+        let t = DirtyThreat::new(Piece::B_QUEEN, Piece::W_ROOK, Square::H8, Square::A1, true);
+        assert_eq!(t.pc(), Piece::B_QUEEN);
+        assert_eq!(t.threatened_pc(), Piece::W_ROOK);
+        assert_eq!(t.pc_sq(), Square::H8);
+        assert_eq!(t.threatened_sq(), Square::A1);
+        assert!(t.add());
+        assert!(
+            !DirtyThreat::new(
+                Piece::W_PAWN,
+                Piece::B_KNIGHT,
+                Square::E4,
+                Square::D5,
+                false
+            )
+            .add()
+        );
     }
 
     #[test]

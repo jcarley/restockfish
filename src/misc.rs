@@ -39,6 +39,64 @@ pub const fn prng_step(mut s: u64) -> (u64, u64) {
     (s, s.wrapping_mul(2685821657736338717))
 }
 
+/// Fixed-capacity list stored inline (C++ `ValueList`). Dereferences to `[T]`.
+#[derive(Clone, Copy)]
+pub struct ValueList<T: Copy + Default, const N: usize> {
+    values: [T; N],
+    len: usize,
+}
+
+impl<T: Copy + Default, const N: usize> ValueList<T, N> {
+    pub fn new() -> Self {
+        ValueList {
+            values: [T::default(); N],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, value: T) {
+        debug_assert!(self.len < N, "ValueList capacity {N} exceeded");
+        self.values[self.len] = value;
+        self.len += 1;
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl<T: Copy + Default + PartialOrd, const N: usize> ValueList<T, N> {
+    /// Pushes `value` only if `value < max` (C++ `push_back_if_lt`).
+    #[inline(always)]
+    pub fn push_if_lt(&mut self, value: T, max: T) {
+        if value < max {
+            self.push(value);
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Default for ValueList<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::Deref for ValueList<T, N> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        &self.values[..self.len]
+    }
+}
+
+impl<T: Copy + Default + std::fmt::Debug, const N: usize> std::fmt::Debug for ValueList<T, N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

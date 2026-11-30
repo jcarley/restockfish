@@ -77,8 +77,9 @@ const KING_STEPS: [i32; 8] = [-9, -8, -7, -1, 1, 7, 8, 9];
 // Tables are built in `const` initializers and stored in `static`s: indexing a `const`
 // array with a runtime index can copy the whole array at each use site.
 
-/// Empty-board attacks for non-pawn pieces, indexed `[piece type][square]`.
-static PSEUDO_ATTACKS: [[Bitboard; Square::NB]; PieceType::NB] = {
+/// Compile-time copy of the empty-board attack table, for other modules' `const`
+/// table builders (runtime code should use [`PSEUDO_ATTACKS`] / the lookup functions).
+pub(crate) const PSEUDO_ATTACKS_TABLE: [[Bitboard; Square::NB]; PieceType::NB] = {
     let mut t = [[Bitboard::EMPTY; Square::NB]; PieceType::NB];
     let mut s = 0;
     while s < Square::NB {
@@ -95,7 +96,10 @@ static PSEUDO_ATTACKS: [[Bitboard; Square::NB]; PieceType::NB] = {
     t
 };
 
-const PAWN_ATTACKS_INIT: [[Bitboard; Square::NB]; Color::NB] = {
+/// Empty-board attacks for non-pawn pieces, indexed `[piece type][square]`.
+static PSEUDO_ATTACKS: [[Bitboard; Square::NB]; PieceType::NB] = PSEUDO_ATTACKS_TABLE;
+
+pub(crate) const PAWN_ATTACKS_TABLE: [[Bitboard; Square::NB]; Color::NB] = {
     let mut t = [[Bitboard::EMPTY; Square::NB]; Color::NB];
     let mut s = 0;
     while s < Square::NB {
@@ -109,7 +113,7 @@ const PAWN_ATTACKS_INIT: [[Bitboard; Square::NB]; Color::NB] = {
 
 /// Pawn attacks indexed `[color][square]`. (C++ stores these in rows 0/1 of
 /// `PseudoAttacks`; they get their own table here.)
-static PAWN_ATTACKS: [[Bitboard; Square::NB]; Color::NB] = PAWN_ATTACKS_INIT;
+static PAWN_ATTACKS: [[Bitboard; Square::NB]; Color::NB] = PAWN_ATTACKS_TABLE;
 
 /// Single pushes plus attacks, indexed `[color][square]`.
 static PAWN_PUSH_OR_ATTACKS: [[Bitboard; Square::NB]; Color::NB] = {
@@ -120,7 +124,7 @@ static PAWN_PUSH_OR_ATTACKS: [[Bitboard; Square::NB]; Color::NB] = {
         let mut s = 0;
         while s < Square::NB {
             let push = Square(s as u8).bb().pawn_single_push(color);
-            t[c][s] = Bitboard(push.0 | PAWN_ATTACKS_INIT[c][s].0);
+            t[c][s] = Bitboard(push.0 | PAWN_ATTACKS_TABLE[c][s].0);
             s += 1;
         }
         c += 1;

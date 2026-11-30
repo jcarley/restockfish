@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 
 use crate::attacks::{
     attacks, between_bb, bishop_attacks, bishop_rook_attacks, king_attacks, knight_attacks,
-    line_bb, pawn_attacks, pseudo_attacks, rook_attacks, sq_index,
+    line_bb, pawn_attacks, pseudo_attacks, ray_pass_bb, rook_attacks, sq_index,
 };
 use crate::bitboard::Bitboard;
 use crate::misc::prng_step;
@@ -1236,6 +1236,167 @@ impl Position {
         self.put_piece(pc, s);
     }
 
+    // Placement variants that also record changed threats for NNUE. Order matters
+    // and follows the C++: threats are computed with the piece on the board when it is
+    // put, and before it is lifted when it is removed.
+
+    #[inline]
+    fn put_piece_dts(&mut self, pc: Piece, s: Square, dts: Option<&mut DirtyThreatList>) {
+        self.put_piece(pc, s);
+        if let Some(dts) = dts {
+            self.update_piece_threats::<true>(pc, true, s, dts, Bitboard::ALL);
+        }
+    }
+
+    #[inline]
+    fn remove_piece_dts(&mut self, s: Square, dts: Option<&mut DirtyThreatList>) {
+        if let Some(dts) = dts {
+            let pc = self.piece_on(s);
+            self.update_piece_threats::<true>(pc, false, s, dts, Bitboard::ALL);
+        }
+        self.remove_piece(s);
+    }
+
+    #[inline]
+    fn move_piece_dts(&mut self, from: Square, to: Square, mut dts: Option<&mut DirtyThreatList>) {
+        let pc = self.piece_on(from);
+        let from_to = from | to;
+        if let Some(dts) = dts.as_deref_mut() {
+            self.update_piece_threats::<true>(pc, false, from, dts, from_to);
+        }
+        self.move_piece(from, to);
+        if let Some(dts) = dts {
+            self.update_piece_threats::<true>(pc, true, to, dts, from_to);
+        }
+    }
+
+    #[inline]
+    fn swap_piece_dts(&mut self, s: Square, pc: Piece, mut dts: Option<&mut DirtyThreatList>) {
+        let old = self.piece_on(s);
+        self.remove_piece(s);
+        if let Some(dts) = dts.as_deref_mut() {
+            self.update_piece_threats::<false>(old, false, s, dts, Bitboard::ALL);
+        }
+        self.put_piece(pc, s);
+        if let Some(dts) = dts {
+            self.update_piece_threats::<false>(pc, true, s, dts, Bitboard::ALL);
+        }
+    }
+
+    /// Records the threat features that change when `pc` is put on (`put_piece`) or
+    /// removed from `s`: threats `pc` makes, threats against `pc`, and (with
+    /// `COMPUTE_RAY`) slider threats discovered or blocked along rays through `s`.
+    /// Rays containing all of `no_rays_containing` are skipped, which avoids double
+    /// counting when a piece moves along a ray it also leaves.
+    fn update_piece_threats<const COMPUTE_RAY: bool>(
+        &self,
+        pc: Piece,
+        put_piece: bool,
+        s: Square,
+        dts: &mut DirtyThreatList,
+        no_rays_containing: Bitboard,
+    ) {
+        let occupied = self.pieces();
+        let (b_attacks, r_attacks) = bishop_rook_attacks(s, occupied);
+        let slider_attacks = b_attacks | r_attacks;
+        let occupied_no_k = occupied ^ self.by_type(PieceType::KING);
+        let pt = pc.type_of();
+        let sliders = (self.by_types(PieceType::BISHOP, PieceType::QUEEN) & b_attacks)
+            | (self.by_types(PieceType::ROOK, PieceType::QUEEN) & r_attacks);
+
+        // Queens can only be threatened by queens among sliders.
+        let can_slider_threat = |target: Piece, slider: Piece| {
+            target.type_of() != PieceType::QUEEN || slider.type_of() == PieceType::QUEEN
+        };
+
+        let process_sliders = |dts: &mut DirtyThreatList, add_direct_attacks: bool| {
+            for slider_sq in sliders {
+                let slider = self.piece_on(slider_sq);
+                let ray = ray_pass_bb(slider_sq, s);
+                let discovered = ray & slider_attacks & occupied_no_k;
+
+                debug_assert!(!discovered.more_than_one());
+                if discovered.any() && (ray & no_rays_containing) != no_rays_containing {
+                    let threatened_sq = discovered.lsb();
+                    let threatened_pc = self.piece_on(threatened_sq);
+                    if can_slider_threat(threatened_pc, slider) {
+                        dts.push(DirtyThreat::new(
+                            slider,
+                            threatened_pc,
+                            slider_sq,
+                            threatened_sq,
+                            !put_piece,
+                        ));
+                    }
+                }
+
+                if add_direct_attacks && can_slider_threat(pc, slider) {
+                    dts.push(DirtyThreat::new(slider, pc, slider_sq, s, put_piece));
+                }
+            }
+        };
+
+        // Kings make no threats.
+        if pt == PieceType::KING {
+            if COMPUTE_RAY {
+                process_sliders(dts, false);
+            }
+            return;
+        }
+
+        let threat_targets = if pt == PieceType::PAWN {
+            self.by_types(PieceType::KNIGHT, PieceType::ROOK)
+        } else if pt == PieceType::BISHOP || pt == PieceType::ROOK {
+            self.by_types(PieceType::PAWN, PieceType::KNIGHT)
+                | self.by_types(PieceType::BISHOP, PieceType::ROOK)
+        } else {
+            occupied_no_k
+        };
+        let threatened = threat_targets
+            & match pt {
+                PieceType::BISHOP => b_attacks,
+                PieceType::ROOK => r_attacks,
+                PieceType::QUEEN => slider_attacks,
+                PieceType::PAWN => pawn_attacks(pc.color(), s),
+                _ => pseudo_attacks(pt, s),
+            };
+        let mut incoming_threats = knight_attacks(s) & self.by_type(PieceType::KNIGHT);
+        if pt == PieceType::KNIGHT || pt == PieceType::ROOK {
+            incoming_threats |= (pawn_attacks(Color::WHITE, s)
+                & self.by_color_type(Color::BLACK, PieceType::PAWN))
+                | (pawn_attacks(Color::BLACK, s)
+                    & self.by_color_type(Color::WHITE, PieceType::PAWN));
+        }
+
+        for threatened_sq in threatened {
+            let threatened_pc = self.piece_on(threatened_sq);
+            debug_assert!(threatened_sq != s && threatened_pc != Piece::NONE);
+            dts.push(DirtyThreat::new(
+                pc,
+                threatened_pc,
+                s,
+                threatened_sq,
+                put_piece,
+            ));
+        }
+
+        if COMPUTE_RAY {
+            process_sliders(dts, true);
+        } else {
+            incoming_threats |= if pt == PieceType::QUEEN {
+                sliders & self.by_type(PieceType::QUEEN)
+            } else {
+                sliders
+            };
+        }
+
+        for src_sq in incoming_threats {
+            let src_pc = self.piece_on(src_sq);
+            debug_assert!(src_sq != s && src_pc != Piece::NONE);
+            dts.push(DirtyThreat::new(src_pc, pc, src_sq, s, put_piece));
+        }
+    }
+
     // ---- making moves -----------------------------------------------------
 
     /// Makes a legal move.
@@ -1246,8 +1407,35 @@ impl Position {
 
     /// Makes a legal move whose `gives_check` result is already known.
     pub fn do_move_with_check(&mut self, m: Move, gives_check: bool) {
+        self.do_move_impl(m, gives_check, None);
+    }
+
+    /// Makes a legal move and records what it changed for NNUE incremental updates.
+    /// `dirties` is overwritten.
+    pub fn do_move_dirty(&mut self, m: Move, gives_check: bool, dirties: &mut Dirties) {
+        dirties.dirty_threats.clear();
+        self.do_move_impl(m, gives_check, Some(dirties));
+    }
+
+    fn do_move_impl(&mut self, m: Move, gives_check: bool, dirties: Option<&mut Dirties>) {
         debug_assert!(m.is_ok());
         let z = zobrist();
+
+        // Split into disjoint borrows; all `None` when not tracking.
+        let (mut dp, mut dts, mut dpps) = match dirties {
+            Some(d) => (
+                Some(&mut d.dirty_piece),
+                Some(&mut d.dirty_threats),
+                Some(&mut d.dirty_pawn_pairs),
+            ),
+            None => (None, None, None),
+        };
+        if let Some(dpps) = dpps.as_deref_mut() {
+            dpps.before = [
+                self.by_color_type(Color::WHITE, PieceType::PAWN),
+                self.by_color_type(Color::BLACK, PieceType::PAWN),
+            ];
+        }
 
         // Save the current state; it is then updated in place into the new one.
         self.history.push(self.st);
@@ -1271,6 +1459,15 @@ impl Position {
             self.piece_on(to)
         };
 
+        if let Some(dp) = dp.as_deref_mut() {
+            *dp = DirtyPiece {
+                pc,
+                from,
+                to,
+                ..DirtyPiece::default()
+            };
+        }
+
         debug_assert_eq!(pc.color(), us);
         debug_assert!(
             captured == Piece::NONE
@@ -1287,7 +1484,8 @@ impl Position {
             debug_assert_eq!(pc, Piece::new(us, PieceType::KING));
             debug_assert_eq!(captured, Piece::new(us, PieceType::ROOK));
 
-            let (kto, rfrom, rto) = self.do_castling(true, us, from, to);
+            let (kto, rfrom, rto) =
+                self.do_castling(true, us, from, to, dts.as_deref_mut(), dp.as_deref_mut());
             to = kto;
 
             let rook_keys = psq(captured, rfrom) ^ psq(captured, rto);
@@ -1308,7 +1506,7 @@ impl Position {
                     debug_assert_eq!(self.piece_on(capsq), Piece::new(them, PieceType::PAWN));
 
                     // Normal captures update the board further down.
-                    self.remove_piece(capsq);
+                    self.remove_piece_dts(capsq, dts.as_deref_mut());
                 }
                 self.st.pawn_key ^= psq(captured, capsq);
             } else {
@@ -1317,6 +1515,11 @@ impl Position {
                 if captured.type_of() <= PieceType::BISHOP {
                     self.st.minor_piece_key ^= psq(captured, capsq);
                 }
+            }
+
+            if let Some(dp) = dp.as_deref_mut() {
+                dp.remove_pc = captured;
+                dp.remove_sq = capsq;
             }
 
             k ^= psq(captured, capsq);
@@ -1367,6 +1570,12 @@ impl Position {
                 debug_assert_eq!(to.relative_rank(us), Rank::R8);
                 debug_assert!(pt >= PieceType::KNIGHT && pt <= PieceType::QUEEN);
 
+                if let Some(dp) = dp {
+                    dp.add_pc = promotion;
+                    dp.add_sq = to;
+                    dp.to = Square::NONE;
+                }
+
                 // psq(pc, to) is zero for a pawn on the last rank, so needn't be cleared.
                 k ^= psq(promotion, to);
                 self.st.material_key ^= z.psq[promotion.index()]
@@ -1399,14 +1608,21 @@ impl Position {
             };
 
             if captured != Piece::NONE && m.type_of() != MoveType::EnPassant {
-                self.remove_piece(from);
-                self.swap_piece(to, to_pc);
+                self.remove_piece_dts(from, dts.as_deref_mut());
+                self.swap_piece_dts(to, to_pc, dts.as_deref_mut());
             } else if pc == to_pc {
-                self.move_piece(from, to);
+                self.move_piece_dts(from, to, dts.as_deref_mut());
             } else {
-                self.remove_piece(from);
-                self.put_piece(to_pc, to);
+                self.remove_piece_dts(from, dts.as_deref_mut());
+                self.put_piece_dts(to_pc, to, dts);
             }
+        }
+
+        if let Some(dpps) = dpps {
+            dpps.after = [
+                self.by_color_type(Color::WHITE, PieceType::PAWN),
+                self.by_color_type(Color::BLACK, PieceType::PAWN),
+            ];
         }
 
         self.st.captured_piece = captured;
@@ -1458,7 +1674,7 @@ impl Position {
         }
 
         if m.type_of() == MoveType::Castling {
-            self.do_castling(false, us, from, to);
+            self.do_castling(false, us, from, to, None, None);
         } else {
             self.move_piece(to, from);
 
@@ -1495,23 +1711,33 @@ impl Position {
         us: Color,
         from: Square,
         to: Square,
+        mut dts: Option<&mut DirtyThreatList>,
+        dp: Option<&mut DirtyPiece>,
     ) -> (Square, Square, Square) {
         let king_side = to > from;
         let rfrom = to;
         let rto = if king_side { Square::F1 } else { Square::D1 }.relative(us);
         let kto = if king_side { Square::G1 } else { Square::C1 }.relative(us);
+        let rook = Piece::new(us, PieceType::ROOK);
+
+        if let Some(dp) = dp {
+            debug_assert!(do_);
+            dp.to = kto;
+            dp.remove_pc = rook;
+            dp.add_pc = rook;
+            dp.remove_sq = rfrom;
+            dp.add_sq = rto;
+        }
 
         // Remove both pieces first: in Chess960 the squares can overlap.
-        self.remove_piece(if do_ { from } else { kto });
-        self.remove_piece(if do_ { rfrom } else { rto });
-        self.put_piece(
+        self.remove_piece_dts(if do_ { from } else { kto }, dts.as_deref_mut());
+        self.remove_piece_dts(if do_ { rfrom } else { rto }, dts.as_deref_mut());
+        self.put_piece_dts(
             Piece::new(us, PieceType::KING),
             if do_ { kto } else { from },
+            dts.as_deref_mut(),
         );
-        self.put_piece(
-            Piece::new(us, PieceType::ROOK),
-            if do_ { rto } else { rfrom },
-        );
+        self.put_piece_dts(rook, if do_ { rto } else { rfrom }, dts);
 
         (kto, rfrom, rto)
     }
