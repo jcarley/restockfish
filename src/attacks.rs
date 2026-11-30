@@ -131,7 +131,7 @@ static PAWN_PUSH_OR_ATTACKS: [[Bitboard; Square::NB]; Color::NB] = {
 /// Square index for table lookups. The `& 63` lets the compiler drop bounds checks
 /// on 64-entry arrays; off-board squares are caught by the debug assertion.
 #[inline(always)]
-fn sq_index(s: Square) -> usize {
+pub(crate) fn sq_index(s: Square) -> usize {
     debug_assert!(s.is_ok());
     s.index() & 63
 }

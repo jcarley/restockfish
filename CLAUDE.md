@@ -24,6 +24,10 @@ Ported so far (each Rust module names its C++ source in its doc comment):
 - `bitboard.rs` ← `bitboard.h/.cpp`
 - `attacks.rs` ← `attacks.h/.cpp` (magic bitboards only; ARM hyperbola and AVX2 paths not ported)
 - `misc.rs` ← `PRNG` from `misc.h`
+- `position.rs` ← `position.h/.cpp` (no NNUE dirty tracking, TT/history prefetch, tablebase `Display` lines, or endgame-code `set()`)
+- `movegen.rs` ← `movegen.h/.cpp` (portable path; `ExtMove` deferred to the move-picker port)
+- `perft.rs` ← `perft.h`; `uci.rs` ← move/square formatting from `uci.cpp`
+- `main.rs`: `restockfish perft <depth> [--chess960] [fen]` prints a per-move divide in Stockfish's `go perft` format
 
 ### Porting conventions
 - C++ enums with arithmetic (`Square`, `Piece`, `PieceType`, `Color`, `File`, `Rank`, `Direction`, `CastlingRights`, `Bound`) are `#[repr(transparent)]` newtypes with associated consts (`Square::E4`, `PieceType::KNIGHT`); `Bitboard(u64)` likewise, with `&`/`|`/`^` overloads against `Square`. `Value`/`Depth`/`Key` stay plain type aliases.
@@ -33,6 +37,12 @@ Ported so far (each Rust module names its C++ source in its doc comment):
 - Where C++ relies on silent unsigned wraparound, use explicit `wrapping_*` ops — debug builds (and `cargo test`) panic on overflow.
 - Runtime-built tables live in a single `LazyLock` (`attacks::TABLES`); its initializer must not call the public lookups that read it (re-entrant init) — use the local `Slider` values instead. `attacks::init()` forces it eagerly.
 - C++ pawn attacks live in rows 0/1 of `PseudoAttacks`; in Rust they are a separate `[color][square]` table.
+- `Position` owns its `StateInfo`s (C++ uses caller-owned structs linked by raw `previous` pointers): the current state is the inline field `st`, earlier plies live in `history: Vec<StateInfo>`. `do_move` pushes `st` onto `history` and updates `st` in place; `undo_move` pops it back; `st_back(n)` replaces walking `previous`. `do_move` requires a *legal* move — debug builds assert `pos_is_ok()` after every move, like C++.
+- Zobrist keys are a compile-time `static` built with `misc::prng_step` from the C++ seed (1070372) in the C++ draw order, so hash keys match Stockfish's. The cuckoo tables are still a `LazyLock`.
+- `put_piece`/`remove_piece`/`swap_piece` are `pub(crate)`: they leave keys and check info stale, so outside code must go through `do_move`/`from_fen`.
+- FEN whitespace uses `is_space` (C `isspace`, which includes `\x0B`), not `u8::is_ascii_whitespace`.
+- C++ `<Color, GenType>` templates become `const` generic `u8` params in `movegen.rs` (enum const generics are unstable).
+- `gen` is a reserved keyword in edition 2024 — use `gen_type`.
 - Magic search must keep the C++ 64-bit seeds and epoch logic; tests assert table sizes `0x1480`/`0x19000` and exhaustively check magic lookups against the slow `sliding_attack`.
 
 ## Commands
@@ -44,9 +54,17 @@ cargo run                   # build and run the binary
 cargo test                  # run all tests
 cargo test <name_substring> # run tests whose name matches
 cargo test <name> -- --exact --nocapture   # one exact test, show stdout
+cargo test --release -- --ignored           # deep perft + movegen cross-check (seconds in release, very slow in debug)
+cargo run --release -- perft 5 [--chess960] [fen]   # perft divide
 cargo clippy --all-targets -- -D warnings  # lint
 cargo fmt                   # format (cargo fmt --check in CI-style checks)
 ```
+
+### Verification
+- `tests/perft.rs`: node counts for the standard perft positions and Chess960 positions; shallow depths run by default, deep ones are `#[ignore]`d.
+- `src/movegen_crosscheck.rs` (test-only module inside the crate, since it uses the `pub(crate)` raw placement methods): compares `GenType::Legal` at every node against an independent brute-force generator (tracks castling rights and e.p. itself; applies moves by raw piece placement). Use it to localize perft mismatches.
+- `position.rs` tests check every incrementally updated key/field against a from-scratch `from_fen(fen())` after each move.
+- The reference Stockfish binary at `/Users/jcarley/Downloads/stockfish/stockfish-macos-universal` is quarantined by Gatekeeper and won't run until the user clears that.
 
 ### Cross-platform release builds (Makefile)
 

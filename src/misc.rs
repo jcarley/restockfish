@@ -19,16 +19,24 @@ impl Prng {
     }
 
     pub fn rand(&mut self) -> u64 {
-        self.s ^= self.s >> 12;
-        self.s ^= self.s << 25;
-        self.s ^= self.s >> 27;
-        self.s.wrapping_mul(2685821657736338717)
+        let (next, out) = prng_step(self.s);
+        self.s = next;
+        out
     }
 
     /// Output with only ~1/8th of the bits set on average; used to find magics fast.
     pub fn sparse_rand(&mut self) -> u64 {
         self.rand() & self.rand() & self.rand()
     }
+}
+
+/// One step of [`Prng::rand`] usable in `const` contexts: returns
+/// `(next state, output)`.
+pub const fn prng_step(mut s: u64) -> (u64, u64) {
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    (s, s.wrapping_mul(2685821657736338717))
 }
 
 #[cfg(test)]
