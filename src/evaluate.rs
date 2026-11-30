@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 
+use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
 use crate::nnue::architecture::LAYER_STACKS;
 use crate::nnue::network::Network;
 use crate::position::Position;
@@ -36,9 +37,16 @@ pub fn blend(pos: &Position, psqt: Value, positional: Value, optimism: i32) -> V
 }
 
 /// Static evaluation of a position not in check, from the side to move's point of view.
-pub fn evaluate(network: &Network, pos: &Position, optimism: i32) -> Value {
+/// `stack`'s latest state must correspond to `pos`.
+pub fn evaluate(
+    network: &Network,
+    pos: &Position,
+    stack: &mut AccumulatorStack,
+    caches: &mut AccumulatorCaches,
+    optimism: i32,
+) -> Value {
     debug_assert!(pos.checkers().is_empty());
-    let (psqt, positional) = network.evaluate(pos);
+    let (psqt, positional) = network.evaluate(pos, stack, caches);
     blend(pos, psqt, positional, optimism)
 }
 
@@ -61,8 +69,9 @@ fn signed_pawns(cp: i32) -> String {
 }
 
 /// The per-bucket table of network contributions (C++ `NNUE::trace`).
-fn nnue_trace(pos: &Position, network: &Network) -> String {
-    let t = network.trace_evaluate(pos);
+fn nnue_trace(pos: &Position, network: &Network, caches: &mut AccumulatorCaches) -> String {
+    let mut stack = AccumulatorStack::new();
+    let t = network.trace_evaluate(pos, &mut stack, caches);
     let side = if pos.side_to_move() == Color::WHITE {
         "White to move)"
     } else {
@@ -99,7 +108,9 @@ pub fn trace(pos: &Position, network: &Network) -> String {
         return "Final evaluation: none (in check)".to_string();
     }
 
-    let mut s = format!("\n{}\n", nnue_trace(pos, network));
+    // Fresh accumulators and caches, as in C++.
+    let mut caches = AccumulatorCaches::new(&network.feature_transformer);
+    let mut s = format!("\n{}\n", nnue_trace(pos, network, &mut caches));
 
     let white = |v: Value| {
         if pos.side_to_move() == Color::WHITE {
@@ -108,7 +119,8 @@ pub fn trace(pos: &Position, network: &Network) -> String {
             -v
         }
     };
-    let (psqt, positional) = network.evaluate(pos);
+    let mut stack = AccumulatorStack::new();
+    let (psqt, positional) = network.evaluate(pos, &mut stack, &mut caches);
     let v = psqt + positional;
     let _ = writeln!(
         s,
@@ -261,10 +273,12 @@ mod tests {
         let Some(net) = network() else { return };
         for &(fen, nnue, final_white) in GOLDEN {
             let pos = Position::from_fen(fen, false).unwrap();
-            let (psqt, positional) = net.evaluate(&pos);
+            let mut stack = AccumulatorStack::new();
+            let mut caches = AccumulatorCaches::new(&net.feature_transformer);
+            let (psqt, positional) = net.evaluate(&pos, &mut stack, &mut caches);
             assert_eq!(psqt + positional, nnue, "raw NNUE for {fen}");
 
-            let v = evaluate(net, &pos, 0);
+            let v = evaluate(net, &pos, &mut stack, &mut caches, 0);
             let v = if pos.side_to_move() == Color::WHITE {
                 v
             } else {

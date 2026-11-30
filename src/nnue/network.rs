@@ -10,6 +10,7 @@
 //! 8 layer stacks (architecture hash, then parameters). The file must end exactly
 //! after the last stack.
 
+use super::accumulator::{AccumulatorCaches, AccumulatorStack};
 use super::architecture::{FC_0_OUTPUTS, FC_1_OUTPUTS, LAYER_STACKS, NetworkArchitecture};
 use super::common::{OUTPUT_SCALE, Reader, VERSION, Writer};
 use super::feature_transformer::{
@@ -106,7 +107,8 @@ impl Network {
         format!("({INPUT_DIMENSIONS}, {HALF_DIMENSIONS}, {FC_0_OUTPUTS}, {FC_1_OUTPUTS}, 1)")
     }
 
-    /// Both perspectives' accumulators computed from scratch.
+    /// Both perspectives' accumulators computed from scratch (the reference for the
+    /// incremental paths).
     pub fn refreshed_accumulator(&self, pos: &Position) -> Box<Accumulator> {
         let mut acc = Accumulator::new_boxed();
         for c in [Color::WHITE, Color::BLACK] {
@@ -130,23 +132,34 @@ impl Network {
         (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE)
     }
 
-    /// `(psqt, positional)` network outputs for the side to move, with the
-    /// accumulator refreshed from scratch.
-    pub fn evaluate(&self, pos: &Position) -> (Value, Value) {
-        let acc = self.refreshed_accumulator(pos);
-        self.evaluate_bucket(pos, &acc, bucket(pos))
+    /// `(psqt, positional)` network outputs for the side to move. `stack`'s latest
+    /// state must correspond to `pos`; it is brought up to date lazily.
+    pub fn evaluate(
+        &self,
+        pos: &Position,
+        stack: &mut AccumulatorStack,
+        caches: &mut AccumulatorCaches,
+    ) -> (Value, Value) {
+        stack.evaluate(pos, &self.feature_transformer, caches);
+        self.evaluate_bucket(pos, &stack.latest().acc, bucket(pos))
     }
 
     /// Outputs of every bucket's layer stack, for the trace.
-    pub fn trace_evaluate(&self, pos: &Position) -> NnueEvalTrace {
-        let acc = self.refreshed_accumulator(pos);
+    pub fn trace_evaluate(
+        &self,
+        pos: &Position,
+        stack: &mut AccumulatorStack,
+        caches: &mut AccumulatorCaches,
+    ) -> NnueEvalTrace {
+        stack.evaluate(pos, &self.feature_transformer, caches);
+        let acc = &stack.latest().acc;
         let mut t = NnueEvalTrace {
             psqt: [0; LAYER_STACKS],
             positional: [0; LAYER_STACKS],
             correct_bucket: bucket(pos),
         };
         for b in 0..LAYER_STACKS {
-            (t.psqt[b], t.positional[b]) = self.evaluate_bucket(pos, &acc, b);
+            (t.psqt[b], t.positional[b]) = self.evaluate_bucket(pos, acc, b);
         }
         t
     }
