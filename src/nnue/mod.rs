@@ -4,4 +4,9 @@
 
 //! NNUE evaluation. Port of Stockfish `nnue/`.
 
+pub mod architecture;
+pub mod common;
+pub mod feature_transformer;
 pub mod features;
+pub mod layers;
+pub mod network;
