@@ -1,0 +1,20 @@
+
+
+NNUE network contributions (Normalized, White to move)
++------------+------------+------------+------------+
+|   Bucket   |  Material  | Positional |   Total    |
+|            |   (PSQT)   |  (Layers)  |            |
++------------+------------+------------+------------+
+|  0         |  +  1.71   |  -  0.70   |  +  1.01   |
+|  1         |  -  0.06   |  -  1.22   |  -  1.28   |
+|  2         |  -  0.23   |  -  0.98   |  -  1.21   |
+|  3         |  -  0.42   |  -  1.28   |  -  1.70   |
+|  4         |  -  0.46   |  -  1.37   |  -  1.84   |
+|  5         |  -  0.48   |  -  1.39   |  -  1.88   |
+|  6         |  -  0.53   |  -  1.36   |  -  1.89   |
+|  7         |  -  0.49   |  -  1.49   |  -  1.98   | <-- this bucket is used
++------------+------------+------------+------------+
+
+NNUE evaluation          -560 (side to move, internal units)
+NNUE evaluation        -1.98 (white side)
+Final evaluation      -2.48 (white side) [with scaled NNUE, ...]

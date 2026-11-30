@@ -201,7 +201,21 @@ impl<W: Write> UciEngine<W> {
                 self.line(&compiler_info());
                 Ok(())
             }
-            "eval" | "bench" | "speedtest" | "export_net" => {
+            "eval" => {
+                let report = self.engine.verify_network();
+                let failed = report.is_err();
+                for line in report.unwrap_or_else(|e| e) {
+                    self.info_string(&line);
+                }
+                if failed {
+                    let _ = self.out.flush();
+                    return Flow::Exit(1);
+                }
+                let trace = self.engine.trace_eval();
+                self.line(&format!("\n{trace}"));
+                Ok(())
+            }
+            "bench" | "speedtest" | "export_net" => {
                 self.info_string(&format!("{token} is not implemented yet"));
                 Ok(())
             }
@@ -418,12 +432,12 @@ mod tests {
         let (out, _) = run_script("position startpos moves e2e4\nflip\nd\n");
         assert!(out.contains("Fen: rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
 
-        let (out, _) = run_script("setoption name Nope value 3\nfoo bar\n# comment\n\neval\n");
+        let (out, _) = run_script("setoption name Nope value 3\nfoo bar\n# comment\n\nbench\n");
         assert_eq!(
             out,
             "No such option: Nope\n\
              Unknown command: 'foo bar'. Type help for more information.\n\
-             info string eval is not implemented yet\n"
+             info string bench is not implemented yet\n"
         );
     }
 

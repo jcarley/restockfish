@@ -6,9 +6,9 @@
 //! clipped ReLUs concatenated between layers. Port of Stockfish
 //! `nnue/nnue_architecture.h`.
 
-use super::common::{Reader, Writer};
+use super::common::{HIDDEN_ONE_VAL, OUTPUT_SCALE, Reader, WEIGHT_SCALE_BITS, Writer};
 use super::feature_transformer::HALF_DIMENSIONS;
-use super::layers::{AffineTransform, ClippedRelu};
+use super::layers::{AffineTransform, ClippedRelu, clipped_relu, sqr_clipped_relu};
 
 /// Hidden layer sizes (C++ `L2`, `L3`).
 pub const FC_0_OUTPUTS: usize = 32;
@@ -59,5 +59,38 @@ impl NetworkArchitecture {
         self.fc_0.write_parameters(w);
         self.fc_1.write_parameters(w);
         self.fc_2.write_parameters(w);
+    }
+
+    /// Runs the layer stack on the transformed features. Returns the positional
+    /// output scaled so that 1.0 is `600 * OUTPUT_SCALE`.
+    pub fn propagate(&self, transformed: &[u8; HALF_DIMENSIONS]) -> i32 {
+        const C0: usize = FC_0_OUTPUTS;
+        const C1: usize = FC_1_OUTPUTS;
+        let mut fc_0_out = [0i32; C0];
+        let mut fc_1_out = [0i32; C1];
+        let mut fc_2_out = [0i32; 1];
+        // [sqr(fc_0), clip(fc_0), sqr(fc_1), clip(fc_1)]
+        let mut concat = [0u8; C0 * 2 + C1 * 2];
+
+        self.fc_0.propagate(transformed, &mut fc_0_out);
+        sqr_clipped_relu(&fc_0_out, &mut concat[..C0], WEIGHT_SCALE_BITS + 1);
+        clipped_relu(&fc_0_out, &mut concat[C0..C0 * 2], WEIGHT_SCALE_BITS + 1);
+        self.fc_1.propagate(&concat[..C0 * 2], &mut fc_1_out);
+        sqr_clipped_relu(
+            &fc_1_out,
+            &mut concat[C0 * 2..C0 * 2 + C1],
+            WEIGHT_SCALE_BITS,
+        );
+        clipped_relu(&fc_1_out, &mut concat[C0 * 2 + C1..], WEIGHT_SCALE_BITS);
+        self.fc_2.propagate(&concat, &mut fc_2_out);
+
+        // Skip connection from the last two fc_0 outputs.
+        let fwd_out = fc_2_out[0] + (fc_0_out[C0 - 2] - fc_0_out[C0 - 1]);
+
+        // fwd_out has 1.0 == HIDDEN_ONE_VAL * 2^WEIGHT_SCALE_BITS * 2; rescale so that
+        // 1.0 == 600 * OUTPUT_SCALE, in i64 to rule out overflow.
+        let multiplier = 600 * i64::from(OUTPUT_SCALE);
+        let denominator = i64::from(HIDDEN_ONE_VAL) * (1 << WEIGHT_SCALE_BITS) * 2;
+        (i64::from(fwd_out) * multiplier / denominator) as i32
     }
 }

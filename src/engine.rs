@@ -7,7 +7,9 @@
 //! transposition table, NNUE and tablebases aren't ported yet; their options are
 //! registered with Stockfish's names, defaults and ranges but only store a value.
 
+use crate::evaluate;
 use crate::movegen::{GenType, MoveList};
+use crate::nnue::network::Network;
 use crate::notation;
 use crate::perft::divide;
 use crate::position::{Position, PositionSetError};
@@ -17,8 +19,7 @@ use crate::ucioption::{OptionsMap, SetOutcome, UciOption};
 /// Maximum `Hash` size in MiB (64-bit builds).
 pub const MAX_HASH_MB: i32 = 33_554_432;
 
-/// Default NNUE network file name (C++ `EvalFileDefaultName`).
-pub const EVAL_FILE_DEFAULT_NAME: &str = "nn-1a298aa575a0.nnue";
+pub use crate::nnue::network::EVAL_FILE_DEFAULT_NAME;
 
 /// `UCI_Elo` range (C++ `Search::Skill::LowestElo/HighestElo`).
 pub const LOWEST_ELO: i32 = 1320;
@@ -57,6 +58,8 @@ impl Limits {
 pub struct Engine {
     pos: Position,
     options: OptionsMap,
+    /// The loaded NNUE network and the `EvalFile` value it was loaded for.
+    network: Option<(Network, String)>,
 }
 
 impl Default for Engine {
@@ -94,7 +97,65 @@ impl Engine {
         Engine {
             pos: Position::startpos(),
             options,
+            network: None,
         }
+    }
+
+    /// Makes sure the network named by `EvalFile` is loaded, looking in the current
+    /// directory and then the binary's directory (C++ `Network::load` + `verify`).
+    /// Returns the lines to report as `info string`: the network summary on success,
+    /// or C++'s ERROR block on failure, after which the engine must exit.
+    pub fn verify_network(&mut self) -> Result<Vec<String>, Vec<String>> {
+        let name = self.options.get("EvalFile").as_str();
+        let name = if name.is_empty() {
+            EVAL_FILE_DEFAULT_NAME.to_string()
+        } else {
+            name.to_string()
+        };
+
+        if self
+            .network
+            .as_ref()
+            .is_none_or(|(_, loaded)| *loaded != name)
+        {
+            let binary_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let candidates = std::iter::once(std::path::PathBuf::from(&name))
+                .chain(binary_dir.map(|d| d.join(&name)));
+            for path in candidates {
+                let parsed = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| Network::from_bytes(&bytes));
+                if let Some((net, _description)) = parsed {
+                    self.network = Some((net, name.clone()));
+                    break;
+                }
+            }
+        }
+
+        match &self.network {
+            Some((net, loaded)) if *loaded == name => Ok(vec![
+                format!("NNUE evaluation using {name} ({}MiB, {})", net.size_mib(), Network::architecture_string()),
+                "Network replica 1: Local memory.".to_string(),
+            ]),
+            _ => Err(vec![
+                "ERROR: Network evaluation parameters compatible with the engine must be available.".to_string(),
+                format!("ERROR: The network file {name} was not loaded successfully."),
+                "ERROR: The UCI option EvalFile might need to specify the full path, including the directory name, to the network file.".to_string(),
+                format!("ERROR: The default net can be downloaded from: https://tests.stockfishchess.org/api/nn/{EVAL_FILE_DEFAULT_NAME}"),
+                "ERROR: The engine will be terminated now.".to_string(),
+            ]),
+        }
+    }
+
+    /// The `eval` trace for the current position (set up afresh from its FEN, like
+    /// C++). Call [`Engine::verify_network`] first.
+    pub fn trace_eval(&self) -> String {
+        let (network, _) = self.network.as_ref().expect("verify_network succeeded");
+        let pos = Position::from_fen(&self.pos.fen(), self.chess960())
+            .expect("current position is valid");
+        evaluate::trace(&pos, network)
     }
 
     pub fn options(&self) -> &OptionsMap {

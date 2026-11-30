@@ -6,8 +6,11 @@
 //! the 1024-wide accumulator per perspective. Port of Stockfish
 //! `nnue/nnue_feature_transformer.h` (parameters; the transform comes with evaluation).
 
-use super::common::{Reader, Writer};
+use super::common::{FT_MAX_VAL, Reader, Writer};
 use super::features::{full_threats, half_ka_v2_hm, pp_3wide};
+use crate::misc::ValueList;
+use crate::position::Position;
+use crate::types::Color;
 
 /// Accumulator width per perspective (C++ `L1`).
 pub const HALF_DIMENSIONS: usize = 1024;
@@ -18,6 +21,23 @@ pub const THREAT_DIMENSIONS: usize = full_threats::DIMENSIONS as usize;
 pub const PAIR_DIMENSIONS: usize = pp_3wide::DIMENSIONS as usize;
 pub const THREAT_AND_PP_DIMENSIONS: usize = THREAT_DIMENSIONS + PAIR_DIMENSIONS;
 pub const INPUT_DIMENSIONS: usize = PSQ_DIMENSIONS + THREAT_AND_PP_DIMENSIONS;
+
+/// The first-layer sums for both perspectives (C++ `Accumulator`): i16 accumulation
+/// (wrapping, as the C++ vector adds do) and i32 PSQT sums per bucket.
+#[derive(Clone)]
+pub struct Accumulator {
+    pub accumulation: [[i16; HALF_DIMENSIONS]; Color::NB],
+    pub psqt_accumulation: [[i32; PSQT_BUCKETS]; Color::NB],
+}
+
+impl Accumulator {
+    pub fn new_boxed() -> Box<Accumulator> {
+        Box::new(Accumulator {
+            accumulation: [[0; HALF_DIMENSIONS]; Color::NB],
+            psqt_accumulation: [[0; PSQT_BUCKETS]; Color::NB],
+        })
+    }
+}
 
 pub struct FeatureTransformer {
     pub biases: Box<[i16]>,
@@ -79,6 +99,112 @@ impl FeatureTransformer {
         r.leb128(pair_psqt)?;
         r.leb128(&mut self.weights)?;
         r.leb128(&mut self.psqt_weights)
+    }
+
+    /// Adds (or subtracts) one piece-square feature's weights.
+    #[inline]
+    pub fn apply_psq(
+        &self,
+        acc: &mut [i16; HALF_DIMENSIONS],
+        psqt: &mut [i32; PSQT_BUCKETS],
+        index: usize,
+        add: bool,
+    ) {
+        let w = &self.weights[index * HALF_DIMENSIONS..(index + 1) * HALF_DIMENSIONS];
+        let p = &self.psqt_weights[index * PSQT_BUCKETS..(index + 1) * PSQT_BUCKETS];
+        if add {
+            acc.iter_mut()
+                .zip(w)
+                .for_each(|(a, &w)| *a = a.wrapping_add(w));
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_add(w));
+        } else {
+            acc.iter_mut()
+                .zip(w)
+                .for_each(|(a, &w)| *a = a.wrapping_sub(w));
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_sub(w));
+        }
+    }
+
+    /// Adds (or subtracts) one threat or pawn-pair feature's weights (i8, widened).
+    #[inline]
+    pub fn apply_threat(
+        &self,
+        acc: &mut [i16; HALF_DIMENSIONS],
+        psqt: &mut [i32; PSQT_BUCKETS],
+        index: usize,
+        add: bool,
+    ) {
+        let w = &self.threat_and_pp_weights[index * HALF_DIMENSIONS..(index + 1) * HALF_DIMENSIONS];
+        let p = &self.threat_and_pp_psqt_weights[index * PSQT_BUCKETS..(index + 1) * PSQT_BUCKETS];
+        if add {
+            acc.iter_mut()
+                .zip(w)
+                .for_each(|(a, &w)| *a = a.wrapping_add(i16::from(w)));
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_add(w));
+        } else {
+            acc.iter_mut()
+                .zip(w)
+                .for_each(|(a, &w)| *a = a.wrapping_sub(i16::from(w)));
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_sub(w));
+        }
+    }
+
+    /// Computes `perspective`'s accumulator from scratch: biases plus the weights of
+    /// every active feature. The reference for all incremental update paths.
+    pub fn refresh(&self, pos: &Position, perspective: Color, acc: &mut Accumulator) {
+        let p = perspective.index();
+        let (a, psqt) = (&mut acc.accumulation[p], &mut acc.psqt_accumulation[p]);
+        a.copy_from_slice(&self.biases);
+        *psqt = [0; PSQT_BUCKETS];
+
+        let mut psq = ValueList::new();
+        half_ka_v2_hm::append_active_indices(perspective, pos, &mut psq);
+        for &i in psq.iter() {
+            self.apply_psq(a, psqt, usize::from(i), true);
+        }
+
+        let mut threats = full_threats::IndexList::new();
+        full_threats::append_active_indices(perspective, pos, &mut threats);
+        pp_3wide::append_active_indices(perspective, pos, &mut threats);
+        for &i in threats.iter() {
+            self.apply_threat(a, psqt, usize::from(i), true);
+        }
+    }
+
+    /// Converts the accumulator into the u8 input of the layer stack, side to move
+    /// first: per perspective, `clamp(a, 0, 255) * clamp(b, 0, 255) / 512` over the
+    /// two halves of its accumulation. Returns the PSQT output for `bucket`.
+    pub fn transform(
+        &self,
+        acc: &Accumulator,
+        stm: Color,
+        output: &mut [u8; HALF_DIMENSIONS],
+        bucket: usize,
+    ) -> i32 {
+        let perspectives = [stm, !stm];
+        let psqt = (acc.psqt_accumulation[perspectives[0].index()][bucket]
+            - acc.psqt_accumulation[perspectives[1].index()][bucket])
+            / 2;
+
+        const HALF: usize = HALF_DIMENSIONS / 2;
+        for (p, &c) in perspectives.iter().enumerate() {
+            let a = &acc.accumulation[c.index()];
+            let out = &mut output[HALF * p..HALF * (p + 1)];
+            for j in 0..HALF {
+                let s0 = i32::from(a[j]).clamp(0, FT_MAX_VAL);
+                let s1 = i32::from(a[j + HALF]).clamp(0, FT_MAX_VAL);
+                out[j] = ((s0 * s1) as u32 / 512) as u8;
+            }
+        }
+        psqt
     }
 
     pub fn write_parameters(&self, w: &mut Writer) {

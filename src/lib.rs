@@ -7,6 +7,7 @@
 pub mod attacks;
 pub mod bitboard;
 pub mod engine;
+pub mod evaluate;
 pub mod misc;
 pub mod movegen;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub mod nnue;
 pub mod notation;
 pub mod perft;
 pub mod position;
+pub mod score;
 pub mod types;
 pub mod uci;
 pub mod ucioption;

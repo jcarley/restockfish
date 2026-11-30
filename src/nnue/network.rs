@@ -10,12 +10,28 @@
 //! 8 layer stacks (architecture hash, then parameters). The file must end exactly
 //! after the last stack.
 
-use super::architecture::{LAYER_STACKS, NetworkArchitecture};
-use super::common::{Reader, VERSION, Writer};
-use super::feature_transformer::FeatureTransformer;
+use super::architecture::{FC_0_OUTPUTS, FC_1_OUTPUTS, LAYER_STACKS, NetworkArchitecture};
+use super::common::{OUTPUT_SCALE, Reader, VERSION, Writer};
+use super::feature_transformer::{
+    Accumulator, FeatureTransformer, HALF_DIMENSIONS, INPUT_DIMENSIONS,
+};
+use crate::position::Position;
+use crate::types::{Color, PieceType, Value};
 
 /// Default network file name: `nn-` + the first 12 hex digits of its SHA-256.
 pub const EVAL_FILE_DEFAULT_NAME: &str = "nn-1a298aa575a0.nnue";
+
+/// Per-bucket network outputs, for the `eval` trace.
+pub struct NnueEvalTrace {
+    pub psqt: [Value; LAYER_STACKS],
+    pub positional: [Value; LAYER_STACKS],
+    pub correct_bucket: usize,
+}
+
+/// Layer stack / PSQT bucket for a position: by total piece count.
+pub fn bucket(pos: &Position) -> usize {
+    ((pos.count_both(PieceType::ALL) - 1) / 4) as usize
+}
 
 pub struct Network {
     pub feature_transformer: FeatureTransformer,
@@ -62,6 +78,77 @@ impl Network {
             stack.read_parameters(&mut r)?;
         }
         r.at_end().then_some((net, description))
+    }
+
+    /// Size in MiB as reported by C++ `verify` (sum of the parameter arrays).
+    pub fn size_mib(&self) -> usize {
+        let ft = &self.feature_transformer;
+        let ft_bytes = ft.biases.len() * 2
+            + ft.weights.len() * 2
+            + ft.psqt_weights.len() * 4
+            + ft.threat_and_pp_weights.len()
+            + ft.threat_and_pp_psqt_weights.len() * 4;
+        let stack_bytes: usize = self
+            .stacks
+            .iter()
+            .map(|s| {
+                (s.fc_0.biases.len() + s.fc_1.biases.len() + s.fc_2.biases.len()) * 4
+                    + s.fc_0.weights.len()
+                    + s.fc_1.weights.len()
+                    + s.fc_2.weights.len()
+            })
+            .sum();
+        (ft_bytes + stack_bytes) / (1024 * 1024)
+    }
+
+    /// The architecture string from C++ `verify`, e.g. `(86896, 1024, 32, 32, 1)`.
+    pub fn architecture_string() -> String {
+        format!("({INPUT_DIMENSIONS}, {HALF_DIMENSIONS}, {FC_0_OUTPUTS}, {FC_1_OUTPUTS}, 1)")
+    }
+
+    /// Both perspectives' accumulators computed from scratch.
+    pub fn refreshed_accumulator(&self, pos: &Position) -> Box<Accumulator> {
+        let mut acc = Accumulator::new_boxed();
+        for c in [Color::WHITE, Color::BLACK] {
+            self.feature_transformer.refresh(pos, c, &mut acc);
+        }
+        acc
+    }
+
+    /// `(psqt, positional)` for one bucket, given an up-to-date accumulator.
+    pub fn evaluate_bucket(
+        &self,
+        pos: &Position,
+        acc: &Accumulator,
+        bucket: usize,
+    ) -> (Value, Value) {
+        let mut transformed = [0u8; HALF_DIMENSIONS];
+        let psqt =
+            self.feature_transformer
+                .transform(acc, pos.side_to_move(), &mut transformed, bucket);
+        let positional = self.stacks[bucket].propagate(&transformed);
+        (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE)
+    }
+
+    /// `(psqt, positional)` network outputs for the side to move, with the
+    /// accumulator refreshed from scratch.
+    pub fn evaluate(&self, pos: &Position) -> (Value, Value) {
+        let acc = self.refreshed_accumulator(pos);
+        self.evaluate_bucket(pos, &acc, bucket(pos))
+    }
+
+    /// Outputs of every bucket's layer stack, for the trace.
+    pub fn trace_evaluate(&self, pos: &Position) -> NnueEvalTrace {
+        let acc = self.refreshed_accumulator(pos);
+        let mut t = NnueEvalTrace {
+            psqt: [0; LAYER_STACKS],
+            positional: [0; LAYER_STACKS],
+            correct_bucket: bucket(pos),
+        };
+        for b in 0..LAYER_STACKS {
+            (t.psqt[b], t.positional[b]) = self.evaluate_bucket(pos, &acc, b);
+        }
+        t
     }
 
     /// Serializes the network in Stockfish's file format.
