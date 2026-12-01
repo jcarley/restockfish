@@ -232,12 +232,12 @@ impl TranspositionTable {
 
     /// Approximate per-mille occupation by entries at most `max_age` generations old,
     /// sampled from the first 1000 clusters.
-    pub fn hashfull(&self, max_age: u8) -> i32 {
+    pub fn hashfull(&self, max_age: i32) -> i32 {
         let generation = self.generation();
         let count: usize = self.table[..1000.min(self.table.len())]
             .iter()
             .flat_map(|c| &c.entry)
-            .filter(|e| e.is_occupied() && e.relative_age(generation) <= max_age)
+            .filter(|e| e.is_occupied() && i32::from(e.relative_age(generation)) <= max_age)
             .count();
         (count / CLUSTER_SIZE) as i32
     }

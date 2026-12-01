@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::benchmark;
-use crate::engine::{Engine, Limits};
+use crate::engine::{Engine, Limits, MAX_HASH_MB, max_threads};
 use crate::position::START_FEN;
 use crate::search::{InfoFull, InfoIteration, InfoShort, SearchListener};
 use crate::types::Color;
@@ -40,6 +40,25 @@ pub fn compiler_info() -> String {
         usize::BITS,
         if cfg!(debug_assertions) { " DEBUG" } else { "" },
     )
+}
+
+/// Formats a non-negative `x` like a default C++ `ostream` (`%g` with 6
+/// significant digits, trailing zeros removed).
+fn format_like_ostream(x: f64) -> String {
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    let int_digits = (x.abs().log10().floor() as i32 + 1).max(1);
+    if int_digits > 6 {
+        // Not reached for search times; C++ would switch to exponent notation.
+        return format!("{x:e}");
+    }
+    let s = format!("{:.*}", (6 - int_digits) as usize, x);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
 }
 
 /// Parses the arguments of a `go` command. On a missing or non-numeric argument,
@@ -234,6 +253,52 @@ impl SearchListener for NodeCountingListener {
     }
 }
 
+/// Times `speedtest` searches: from the start of each search to its best move,
+/// adding up the nodes of its last PV line. Prints nothing.
+#[derive(Default)]
+struct SpeedtestListener {
+    state: Mutex<SpeedtestState>,
+}
+
+#[derive(Default)]
+struct SpeedtestState {
+    started: Option<Instant>,
+    last_nodes: u64,
+    total_time: std::time::Duration,
+    total_nodes: u64,
+}
+
+impl SpeedtestListener {
+    fn reset(&self) {
+        *self.state.lock().unwrap() = SpeedtestState::default();
+    }
+
+    fn totals(&self) -> (std::time::Duration, u64) {
+        let st = self.state.lock().unwrap();
+        (st.total_time, st.total_nodes)
+    }
+}
+
+impl SearchListener for SpeedtestListener {
+    fn on_start(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.started = Some(Instant::now());
+        st.last_nodes = 0;
+    }
+
+    fn on_update_full(&self, info: &InfoFull) {
+        self.state.lock().unwrap().last_nodes = info.nodes;
+    }
+
+    fn on_bestmove(&self, _bestmove: &str, _ponder: &str) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(start) = st.started {
+            st.total_time += start.elapsed();
+        }
+        st.total_nodes += st.last_nodes;
+    }
+}
+
 /// The UCI command interpreter (C++ `UCIEngine`), writing responses to `out`.
 pub struct UciEngine {
     engine: Engine,
@@ -359,10 +424,7 @@ impl UciEngine {
                 Ok(())
             }
             "bench" => self.bench(rest),
-            "speedtest" => {
-                self.info_string(&format!("{token} is not implemented yet"));
-                Ok(())
-            }
+            "speedtest" => self.speedtest(rest),
             "--help" | "help" | "--license" | "license" => {
                 self.line(HELP);
                 Ok(())
@@ -508,6 +570,134 @@ impl UciEngine {
              Nodes/second    : {}",
             1000 * nodes / elapsed
         );
+        Ok(())
+    }
+
+    /// `speedtest [threads] [hash MiB] [seconds]`: replays recorded games with
+    /// timed searches (all threads by default) and reports the speed and hash use on
+    /// stderr (C++ `UCIEngine::benchmark`). Search output is silenced.
+    fn speedtest(&mut self, args: &str) -> Result<(), Failure> {
+        const NUM_WARMUP_POSITIONS: usize = 3;
+
+        let hardware = std::thread::available_parallelism().map_or(1, |n| n.get()) as i64;
+        let setup = benchmark::setup_benchmark(
+            args,
+            hardware,
+            i64::from(max_threads()),
+            i64::from(MAX_HASH_MB),
+        );
+        for warning in &setup.warnings {
+            eprintln!("{warning}");
+        }
+        let num_go = setup
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("go "))
+            .count();
+
+        self.setoption(&format!("name Threads value {}", setup.threads));
+        self.setoption(&format!("name Hash value {}", setup.tt_size));
+        self.setoption("name UCI_Chess960 value false");
+        // C++ verifies (silently) at each go; check once, up front.
+        if self.engine.verify_network().is_err() {
+            return Err(Failure::Terminate);
+        }
+
+        let listener = Arc::new(SpeedtestListener::default());
+        let mut cnt = 1;
+
+        // Warmup
+        for cmd in &setup.commands {
+            let (token, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
+            match token {
+                "go" => {
+                    eprint!("\rWarmup position {cnt}/{NUM_WARMUP_POSITIONS}");
+                    cnt += 1;
+                    self.run_silently(rest, &listener)?;
+                }
+                "position" => self.position(rest)?,
+                "ucinewgame" => self.engine.search_clear(),
+                _ => {}
+            }
+            if cnt > NUM_WARMUP_POSITIONS {
+                break;
+            }
+        }
+        eprintln!();
+
+        // Hash use after each search: entries of this search only, and of any age.
+        const HASHFULL_AGES: [i32; 2] = [0, 999];
+        let (mut max_hashfull, mut total_hashfull) = ([0; 2], [0; 2]);
+        let mut readings = 0;
+
+        self.engine.search_clear();
+        listener.reset();
+        cnt = 1;
+        for cmd in &setup.commands {
+            let (token, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
+            match token {
+                "go" => {
+                    eprint!("\rPosition {cnt}/{num_go}");
+                    cnt += 1;
+                    self.run_silently(rest, &listener)?;
+                    readings += 1;
+                    for (i, age) in HASHFULL_AGES.into_iter().enumerate() {
+                        let h = self.engine.hashfull(age);
+                        max_hashfull[i] = max_hashfull[i].max(h);
+                        total_hashfull[i] += h;
+                    }
+                }
+                "position" => self.position(rest)?,
+                "ucinewgame" => self.engine.search_clear(),
+                _ => {}
+            }
+        }
+
+        let (total_time, nodes) = listener.totals();
+        let total_ms = (total_time.as_millis() as u64).max(1);
+        eprintln!();
+        eprintln!(
+            "===========================\n\
+             Version                    : {ENGINE_VERSION}{}\
+             Large pages                : no\n\
+             User invocation            : speedtest {}\n\
+             Filled invocation          : speedtest {}\n\
+             Available processors       : {}\n\
+             Thread count               : {}\n\
+             Thread binding             : none\n\
+             TT size [MiB]              : {}\n\
+             Hash max, avg [per mille]  : \n    \
+             single search          : {}, {}\n    \
+             single game            : {}, {}\n\
+             Total nodes searched       : {nodes}\n\
+             Total search time [s]      : {}\n\
+             Nodes/second               : {}",
+            compiler_info(),
+            setup.original_invocation,
+            setup.filled_invocation,
+            self.engine.available_processors(),
+            setup.threads,
+            setup.tt_size,
+            max_hashfull[0],
+            total_hashfull[0] / readings.max(1),
+            max_hashfull[1],
+            total_hashfull[1] / readings.max(1),
+            format_like_ostream(total_ms as f64 / 1000.0),
+            1000 * nodes / total_ms,
+        );
+        Ok(())
+    }
+
+    /// Runs one `go` to completion with output going to `listener` only.
+    fn run_silently(
+        &mut self,
+        args: &str,
+        listener: &Arc<SpeedtestListener>,
+    ) -> Result<(), Failure> {
+        let limits =
+            parse_limits(args).map_err(|token| format!("Invalid argument for '{token}'"))?;
+        self.engine.go(limits, listener.clone());
+        self.engine.wait_for_search_finished();
         Ok(())
     }
 
@@ -699,12 +889,11 @@ mod tests {
         let (out, _) = run_script("position startpos moves e2e4\nflip\nd\n");
         assert!(out.contains("Fen: rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
 
-        let (out, _) = run_script("setoption name Nope value 3\nfoo bar\n# comment\n\nspeedtest\n");
+        let (out, _) = run_script("setoption name Nope value 3\nfoo bar\n# comment\n\n");
         assert_eq!(
             out,
             "No such option: Nope\n\
-             Unknown command: 'foo bar'. Type help for more information.\n\
-             info string speedtest is not implemented yet\n"
+             Unknown command: 'foo bar'. Type help for more information.\n"
         );
     }
 

@@ -117,3 +117,43 @@ fn multithreaded_bench_completes() {
     assert_eq!(stdout.matches("\nbestmove ").count(), 51);
     assert!(stderr.contains("\nPosition: 51/51 ("), "{stderr}");
 }
+
+#[test]
+fn speedtest_reports_like_stockfish() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join("nn-1a298aa575a0.nnue").exists() {
+        eprintln!("skipping: network file not found");
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_restockfish"))
+        .current_dir(root)
+        .args(["speedtest", "2", "16", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    // Search output is silenced; setting Threads reports the allocation.
+    assert!(
+        stdout.ends_with("\ninfo string Using 2 threads\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.starts_with(
+            "\rWarmup position 1/3\rWarmup position 2/3\rWarmup position 3/3\n\rPosition 1/258"
+        ),
+        "{stderr}"
+    );
+    for line in [
+        "\rPosition 258/258\n===========================\nVersion                    : Stockfish 19\n",
+        "\nUser invocation            : speedtest 2 16 1\n",
+        "\nFilled invocation          : speedtest 2 16 1\n",
+        "\nThread count               : 2\n",
+        "\nTT size [MiB]              : 16\n",
+        "\nHash max, avg [per mille]  : \n    single search          : ",
+        "\nTotal nodes searched       : ",
+        "\nNodes/second               : ",
+    ] {
+        assert!(stderr.contains(line), "missing {line:?} in {stderr}");
+    }
+}

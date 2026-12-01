@@ -122,6 +122,8 @@ pub struct InfoIteration {
 
 /// Receives the search's output (C++ `UpdateContext`). Called from the search thread.
 pub trait SearchListener: Send + Sync {
+    /// The search starts (after time management and TT aging are set up).
+    fn on_start(&self) {}
     fn on_update_no_moves(&self, _info: &InfoShort) {}
     fn on_update_full(&self, _info: &InfoFull) {}
     fn on_iter(&self, _info: &InfoIteration) {}
@@ -2938,6 +2940,7 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
         .init(&mut limits, us, game_ply, &settings, &mut adjust);
     manager.original_time_adjust = adjust;
     tt.new_search();
+    listener.on_start();
 
     if root_moves.is_empty() {
         let v = if pos.checkers().any() {

@@ -172,16 +172,21 @@ impl Engine {
     /// The processors available (C++ `numa_config_information_as_string`). The
     /// machine is treated as a single NUMA node.
     pub fn numa_config_information(&self) -> String {
+        format!("Available processors: {}", self.available_processors())
+    }
+
+    /// The processor list of the single NUMA node (C++ `get_numa_config_as_string`).
+    pub fn available_processors(&self) -> String {
         let n = std::thread::available_parallelism().map_or(1, |n| n.get());
         if n > 1 {
-            format!("Available processors: 0-{}", n - 1)
+            format!("0-{}", n - 1)
         } else {
-            "Available processors: 0".to_string()
+            "0".to_string()
         }
     }
 
     /// Hash table occupation in per mille, counting entries up to `max_age` searches old.
-    pub fn hashfull(&self, max_age: u8) -> i32 {
+    pub fn hashfull(&self, max_age: i32) -> i32 {
         self.tt.hashfull(max_age)
     }
 
