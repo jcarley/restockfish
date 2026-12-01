@@ -217,6 +217,10 @@ impl SearchListener for UciListener {
         ));
     }
 
+    fn on_info_string(&self, message: &str) {
+        self.out.line(&format!("info string {message}"));
+    }
+
     fn on_bestmove(&self, bestmove: &str, ponder: &str) {
         if ponder.is_empty() {
             self.out.line(&format!("bestmove {bestmove}"));
@@ -246,6 +250,10 @@ impl SearchListener for NodeCountingListener {
 
     fn on_iter(&self, info: &InfoIteration) {
         self.inner.on_iter(info);
+    }
+
+    fn on_info_string(&self, message: &str) {
+        self.inner.on_info_string(message);
     }
 
     fn on_bestmove(&self, bestmove: &str, ponder: &str) {

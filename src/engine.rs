@@ -22,7 +22,7 @@ use crate::nnue::network::{LoadedNetwork, Network, load_file};
 use crate::notation;
 use crate::perft::divide;
 use crate::position::{Position, PositionSetError};
-use crate::syzygy::{ProbeState, Tablebases};
+use crate::syzygy::{ProbeState, Tablebases, TbOptions};
 use crate::types::{CastlingRights, Depth, MAX_MOVES, Move};
 use crate::ucioption::{OptionsMap, SetOutcome, UciOption};
 
@@ -58,6 +58,8 @@ pub struct Settings {
     pub limit_strength: bool,
     pub elo: i32,
     pub show_wdl: bool,
+    /// `Syzygy50MoveRule`, `SyzygyProbeDepth` and `SyzygyProbeLimit`.
+    pub syzygy: TbOptions,
 }
 
 impl Settings {
@@ -74,6 +76,11 @@ impl Settings {
             limit_strength: o.get("UCI_LimitStrength").as_bool(),
             elo: o.get("UCI_Elo").as_int(),
             show_wdl: o.get("UCI_ShowWDL").as_bool(),
+            syzygy: TbOptions {
+                rule50: o.get("Syzygy50MoveRule").as_bool(),
+                probe_depth: o.get("SyzygyProbeDepth").as_int(),
+                probe_limit: o.get("SyzygyProbeLimit").as_int(),
+            },
         }
     }
 }
@@ -419,6 +426,7 @@ impl Engine {
             limits,
             root_moves,
             tt: Arc::clone(&self.tt),
+            tablebases: Arc::clone(&self.tablebases),
             network,
             settings: self.settings.clone(),
             control: Arc::clone(&self.control),

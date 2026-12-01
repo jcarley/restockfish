@@ -5,7 +5,8 @@
 //! The search must reproduce Stockfish exactly: replays `data/search_script.txt` and
 //! compares every `info depth` line and best move with the output of the C++ engine
 //! (`data/search_golden.txt`, `time` and `nps` removed). Covers persistence of the
-//! histories across searches, `ucinewgame`, MultiPV, WDL and Chess960.
+//! histories across searches, `ucinewgame`, MultiPV, WDL and Chess960; a second
+//! script does the same with Syzygy tablebases.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -25,15 +26,12 @@ fn strip_timing(line: &str) -> String {
     out.join(" ")
 }
 
-#[test]
-fn search_output_matches_stockfish() {
+/// Replays `tests/data/<script>` (with `<SYZYGY>` replaced by `syzygy_dir`) and
+/// compares every `info depth` line and best move with `tests/data/<golden>`.
+fn replay_matches_golden(script: &str, golden: &str, syzygy_dir: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if !root.join("nn-1a298aa575a0.nnue").exists() {
-        eprintln!("skipping: network file not found");
-        return;
-    }
-    let script = std::fs::read_to_string(root.join("tests/data/search_script.txt")).unwrap();
-    let golden = std::fs::read_to_string(root.join("tests/data/search_golden.txt")).unwrap();
+    let script = std::fs::read_to_string(root.join("tests/data").join(script)).unwrap();
+    let golden = std::fs::read_to_string(root.join("tests/data").join(golden)).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_restockfish"))
         .current_dir(root)
@@ -46,6 +44,7 @@ fn search_output_matches_stockfish() {
 
     let mut got = Vec::new();
     for cmd in script.lines() {
+        let cmd = cmd.replace("<SYZYGY>", syzygy_dir);
         writeln!(stdin, "{cmd}").unwrap();
         stdin.flush().unwrap();
         if !cmd.starts_with("go") {
@@ -72,6 +71,42 @@ fn search_output_matches_stockfish() {
         assert_eq!(g, e, "line {}", i + 1);
     }
     assert_eq!(got.len(), expected.len());
+}
+
+fn have_network() -> bool {
+    let found = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("nn-1a298aa575a0.nnue")
+        .exists();
+    if !found {
+        eprintln!("skipping: network file not found");
+    }
+    found
+}
+
+#[test]
+fn search_output_matches_stockfish() {
+    if have_network() {
+        replay_matches_golden("search_script.txt", "search_golden.txt", "");
+    }
+}
+
+/// Searches with the 3-4-5-man Syzygy tables (in the gitignored `syzygy/`): root
+/// ranking, in-search probes, TB scores, PV extension, MultiPV and a high 50-move
+/// counter.
+#[test]
+fn syzygy_search_matches_stockfish() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("syzygy");
+    if !dir.join("KRvK.rtbz").exists() {
+        eprintln!("skipping: tablebases not found in syzygy/");
+        return;
+    }
+    if have_network() {
+        replay_matches_golden(
+            "syzygy_script.txt",
+            "syzygy_golden.txt",
+            dir.to_str().unwrap(),
+        );
+    }
 }
 
 #[test]

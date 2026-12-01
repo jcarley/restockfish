@@ -1,0 +1,27 @@
+setoption name Hash value 16
+setoption name SyzygyPath value <SYZYGY>
+position fen 8/8/8/8/8/k7/8/K1R5 w - - 0 1
+go depth 8
+ucinewgame
+position fen r7/8/8/2k5/8/8/1PPK4/8 w - - 0 1
+go depth 10
+ucinewgame
+position fen 8/8/8/1Pp5/8/k7/6B1/6K1 w - c6 0 1
+go depth 9
+ucinewgame
+position fen 8/8/1b6/6N1/6K1/8/4k3/7b w - - 0 1
+go depth 9
+ucinewgame
+position fen 8/8/8/3B4/7k/B1n5/8/7K w - - 63 90
+go depth 9
+setoption name MultiPV value 3
+ucinewgame
+position fen 8/3P4/Pk6/6K1/8/5P2/8/8 b - - 0 1
+go depth 8
+setoption name MultiPV value 1
+ucinewgame
+position fen 4k3/7p/8/8/8/8/1q6/KQ5R w - - 0 1
+go depth 10
+ucinewgame
+position fen 6k1/4pp1p/3p2p1/P1pPb3/R7/1r2P1PP/3B1P2/6K1 w - - 0 1
+go depth 10

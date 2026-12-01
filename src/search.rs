@@ -33,6 +33,7 @@ use crate::nnue::network::Network;
 use crate::notation::uci_move;
 use crate::position::Position;
 use crate::score::{Score, wdl};
+use crate::syzygy::{Config as TbConfig, ProbeState, Tablebases};
 use crate::timeman::TimeManagement;
 use crate::tt::TranspositionTable;
 use crate::types::*;
@@ -128,6 +129,8 @@ pub trait SearchListener: Send + Sync {
     fn on_update_no_moves(&self, _info: &InfoShort) {}
     fn on_update_full(&self, _info: &InfoFull) {}
     fn on_iter(&self, _info: &InfoIteration) {}
+    /// An `info string` message from the search (C++ prints these directly).
+    fn on_info_string(&self, _message: &str) {}
     /// The search is finished; `ponder` is empty if there is no ponder move.
     fn on_bestmove(&self, bestmove: &str, ponder: &str);
 }
@@ -328,6 +331,7 @@ pub struct SearchJob {
     pub limits: Limits,
     pub root_moves: Vec<Move>,
     pub tt: Arc<TranspositionTable>,
+    pub tablebases: Arc<Tablebases>,
     pub network: Arc<crate::nnue::network::LoadedNetwork>,
     pub settings: Settings,
     pub control: Arc<SearchControl>,
@@ -446,7 +450,6 @@ pub(crate) struct RootMove {
     pub(crate) tb_rank: i32,
     /// The score shown when the root is in the tablebases (C++ leaves it unset
     /// otherwise).
-    #[allow(dead_code)] // Read by the search's output (next stage).
     pub(crate) tb_score: Value,
     pub(crate) pv: Vec<Move>,
     previous_pv: Vec<Move>,
@@ -670,6 +673,9 @@ struct Searcher<'a> {
     hist: &'a ThreadHistories,
     shared: &'a SharedHistories,
     tt: &'a TranspositionTable,
+    tb: &'a Tablebases,
+    /// How this search uses the tablebases, decided at the root.
+    tb_config: TbConfig,
     network: &'a Network,
     control: &'a SearchControl,
     settings: &'a Settings,
@@ -1000,13 +1006,21 @@ impl<'a> Searcher<'a> {
     // ---- output --------------------------------------------------------------
 
     /// Sends the PV lines of `root_moves` (the main thread's, or the best thread's at
-    /// the end), with the node and TB-hit counts of all threads.
-    fn output_pv(&self, pos: &Position, root_moves: &[RootMove], depth: Depth) {
+    /// the end), with the node and TB-hit counts of all threads. With the root in
+    /// the tablebases, shows TB scores and extends decisive PVs to the outcome,
+    /// which may shorten or lengthen `root_moves`' PVs.
+    fn output_pv(&self, pos: &mut Position, root_moves: &mut [RootMove], depth: Depth) {
         let nodes = self.nodes_searched();
         let multi_pv = (self.settings.multi_pv as usize).min(root_moves.len());
-        let tb_hits = self.tb_hits();
+        let root_in_tb = self.tb_config.root_in_tb;
+        let tb_hits = self.tb_hits()
+            + if root_in_tb {
+                root_moves.len() as u64
+            } else {
+                0
+            };
 
-        for (i, rm) in root_moves.iter().enumerate().take(multi_pv) {
+        for (i, rm) in root_moves.iter_mut().enumerate().take(multi_pv) {
             let use_previous_score = rm.score == -VALUE_INFINITE;
             if depth == 1 && use_previous_score && i > 0 {
                 continue;
@@ -1026,6 +1040,21 @@ impl<'a> Searcher<'a> {
                 v = VALUE_ZERO;
             }
 
+            let is_tb_score = root_in_tb && !is_mate_or_mated(v);
+            if is_tb_score {
+                v = rm.tb_score;
+            }
+
+            // Possibly correct and extend the PV, and in exceptional cases v.
+            // Previous PVs were already extended. Inexact flags mean an unreliable PV.
+            if is_decisive(v)
+                && !is_mate_or_mated(v)
+                && !use_previous_score
+                && (!rm.is_inexact() || is_tb_score)
+            {
+                v = self.syzygy_extend_pv(pos, rm, v, multi_pv);
+            }
+
             let line = if use_previous_score {
                 &rm.previous_pv
             } else {
@@ -1038,8 +1067,9 @@ impl<'a> Searcher<'a> {
             }
 
             debug_assert!(!(rm.inexact_lower && rm.inexact_upper));
-            // Previous scores are exact, even though their flags may say otherwise.
-            let bound = if use_previous_score {
+            // TB and previous scores are exact, even though their flags may say
+            // otherwise.
+            let bound = if is_tb_score || use_previous_score {
                 ""
             } else if rm.inexact_lower {
                 "lowerbound"
@@ -1065,6 +1095,151 @@ impl<'a> Searcher<'a> {
                 hashfull: self.tt.hashfull(0),
             });
         }
+    }
+
+    /// Corrects and extends the PV of a move with a TB (not mate) score (C++
+    /// `syzygy_extend_pv`): keeps the search PV as long as it is verified to keep
+    /// the game outcome, truncates it after that, then extends it to mate with the
+    /// top-ranked moves (a possible continuation, not a proven mating line).
+    /// Returns the score, which is a draw in the exceptional case that the line
+    /// reaches a 50-move draw.
+    fn syzygy_extend_pv(
+        &self,
+        pos: &mut Position,
+        root_move: &mut RootMove,
+        mut v: Value,
+        multi_pv: usize,
+    ) -> Value {
+        let start = Instant::now();
+        let move_overhead = f64::from(self.settings.move_overhead);
+        let rule50 = self.settings.syzygy.rule50;
+        let limits = &self.limits;
+
+        // Use at most move_overhead / 2 ms when time management is active (with
+        // nodestime, the moves cost no time).
+        let time_abort = || {
+            limits.npmsec == 0
+                && limits.use_time_management()
+                && 2.0 * multi_pv as f64 * start.elapsed().as_secs_f64() * 1000.0 >= move_overhead
+        };
+
+        if time_abort() {
+            return v;
+        }
+
+        let legal_root_moves = |pos: &Position| -> Vec<RootMove> {
+            MoveList::new(pos, GenType::Legal)
+                .iter()
+                .map(|&m| RootMove::new(m))
+                .collect()
+        };
+
+        // Step 0: make the root move; no correction allowed, as needed for MultiPV.
+        pos.do_move(root_move.pv[0]);
+        let mut ply = 1;
+
+        // Step 1: walk the PV to the last position in the TB with the correct
+        // decisive score.
+        while ply < root_move.pv.len() {
+            let pv_move = root_move.pv[ply];
+            let mut legal = legal_root_moves(pos);
+            let config =
+                self.tb
+                    .rank_root_moves(self.settings.syzygy, pos, &mut legal, false, &time_abort);
+            let rank = legal
+                .iter()
+                .find(|rm| rm.pv[0] == pv_move)
+                .expect("legal PV move")
+                .tb_rank;
+            if legal[0].tb_rank != rank {
+                break;
+            }
+
+            ply += 1;
+            pos.do_move(pv_move);
+
+            // No repetitions or drawing moves along the PV in the TB regime.
+            if config.root_in_tb
+                && ((rule50 && pos.is_draw(ply as i32)) || pos.is_repetition(ply as i32))
+            {
+                pos.undo_move(pv_move);
+                ply -= 1;
+                break;
+            }
+
+            // The PV shown is validated and ends in the TB; if it can't be
+            // validated in time, it isn't shown.
+            if config.root_in_tb && time_abort() {
+                break;
+            }
+        }
+
+        // Keep the verified part of the PV.
+        root_move.pv.truncate(ply);
+
+        // Step 2: extend the PV to mate, as if exploring syzygy-tables.info with the
+        // top-ranked moves (minimal DTZ); optimal mates only for simple endgames.
+        while !(rule50 && pos.is_draw(0)) {
+            if time_abort() {
+                break;
+            }
+
+            // Break DTZ ties by restricting the opponent's mobility, without
+            // giving the opponent a capture.
+            let mut legal = legal_root_moves(pos);
+            for rm in &mut legal {
+                pos.do_move(rm.pv[0]);
+                for &m_opp in MoveList::new(pos, GenType::Legal).iter() {
+                    rm.tb_rank -= if pos.capture(m_opp) { 100 } else { 1 };
+                }
+                pos.undo_move(rm.pv[0]);
+            }
+
+            // Mate found.
+            if legal.is_empty() {
+                break;
+            }
+
+            // Sort by that rank (stable), breaking ties of the DTZ ranking below.
+            legal.sort_by_key(|rm| std::cmp::Reverse(rm.tb_rank));
+
+            // The winning side minimizes DTZ, the losing side maximizes it.
+            let config =
+                self.tb
+                    .rank_root_moves(self.settings.syzygy, pos, &mut legal, true, &time_abort);
+
+            // Without DTZ a mate might not be found: bail out.
+            if !config.root_in_tb || config.cardinality > 0 {
+                break;
+            }
+
+            let pv_move = legal[0].pv[0];
+            root_move.pv.push(pv_move);
+            pos.do_move(pv_move);
+        }
+
+        // A draw here is exceptional: it can't happen without the 50-move rule or in
+        // engine play (with a winning score and correct TB play), but a position
+        // reached with a non-optimal 50-move counter can be a 50-move draw that the
+        // DTZ rounding can't always rank (e.g. 8/8/6k1/3B4/3K4/4N3/8/8 w - - 54 106).
+        // The score then follows the PV. A TB loss score may still be shown if the
+        // engine hasn't found a drawing move yet.
+        if pos.is_draw(0) {
+            v = VALUE_DRAW;
+        }
+
+        // Undo the PV moves.
+        for &m in root_move.pv.iter().rev() {
+            pos.undo_move(m);
+        }
+
+        // Report if the extension couldn't complete in time.
+        if time_abort() {
+            self.listener.on_info_string(
+                "Syzygy based PV extension requires more time, increase Move Overhead as needed.",
+            );
+        }
+        v
     }
 
     // ---- iterative deepening -------------------------------------------------
@@ -1219,7 +1394,9 @@ impl<'a> Searcher<'a> {
                         && (best_value <= alpha || best_value >= beta)
                         && self.nodes > NODES_LIMIT_OUTPUT
                     {
-                        self.output_pv(pos, &self.root_moves, self.root_depth);
+                        let mut rms = std::mem::take(&mut self.root_moves);
+                        self.output_pv(pos, &mut rms, self.root_depth);
+                        self.root_moves = rms;
                     }
 
                     if best_value <= alpha {
@@ -1290,7 +1467,9 @@ impl<'a> Searcher<'a> {
                     && !self.control.stopped()
                     && (pv_idx + 1 == multi_pv || self.nodes > NODES_LIMIT_OUTPUT)
                 {
-                    self.output_pv(pos, &self.root_moves, self.root_depth);
+                    let mut rms = std::mem::take(&mut self.root_moves);
+                    self.output_pv(pos, &mut rms, self.root_depth);
+                    self.root_moves = rms;
                     uci_pv_sent = pv_idx + 1 == multi_pv;
                 }
 
@@ -1507,7 +1686,7 @@ impl<'a> Searcher<'a> {
         let us = pos.side_to_move();
         self.stack[ss].move_count = 0;
         let mut best_value = -VALUE_INFINITE;
-        let max_value = VALUE_INFINITE; // Only lowered by tablebase probes.
+        let mut max_value = VALUE_INFINITE;
         let ply = self.stack[ss].ply;
 
         self.stack[ss].follow_pv = root_node
@@ -1730,7 +1909,71 @@ impl<'a> Searcher<'a> {
             tt_writer.penalize(1);
         }
 
-        // Step 7. Tablebases probe: not ported yet.
+        // Step 7. Tablebases probe
+        if !root_node && excluded_move == Move::NONE && self.tb_config.cardinality != 0 {
+            let pieces_count = pos.count_both(PieceType::ALL);
+            let cardinality = self.tb_config.cardinality;
+
+            if pieces_count <= cardinality
+                && (pieces_count < cardinality || depth >= self.tb_config.probe_depth)
+                && pos.rule50_count() == 0
+                && !pos.can_castle(CastlingRights::ANY)
+            {
+                let mut err = ProbeState::Ok;
+                let wdl = self.tb.probe_wdl(pos, &mut err) as i32;
+
+                // Force a time check on the next occasion.
+                if let Some(m) = self.manager.as_deref_mut() {
+                    m.calls_cnt = 0;
+                }
+
+                if err != ProbeState::Fail {
+                    self.threads[self.thread_idx]
+                        .tb_hits
+                        .fetch_add(1, Ordering::Relaxed);
+
+                    let draw_score = i32::from(self.tb_config.use_rule50);
+                    let tb_value = VALUE_TB - ply;
+
+                    // Scores in the range VALUE_TB to VALUE_TB_WIN_IN_MAX_PLY.
+                    let (value, b) = if wdl < -draw_score {
+                        (-tb_value, Bound::UPPER)
+                    } else if wdl > draw_score {
+                        (tb_value, Bound::LOWER)
+                    } else {
+                        (VALUE_DRAW + 2 * wdl * draw_score, Bound::EXACT)
+                    };
+
+                    let cutoff = if b == Bound::LOWER {
+                        value >= beta
+                    } else {
+                        value <= alpha
+                    };
+                    if b == Bound::EXACT || cutoff {
+                        tt_writer.write(
+                            pos_key,
+                            value_to_tt(value, ply),
+                            self.stack[ss].tt_pv,
+                            b,
+                            (depth + 6).min(MAX_PLY - 1),
+                            Move::NONE,
+                            VALUE_NONE,
+                            tt.generation(),
+                        );
+                        return value;
+                    }
+
+                    if pv_node {
+                        if b == Bound::LOWER {
+                            best_value = value;
+                            alpha = alpha.max(best_value);
+                        } else {
+                            max_value = value;
+                        }
+                    }
+                }
+            }
+        }
 
         let mut probcut_beta;
         let mut value;
@@ -2827,6 +3070,8 @@ impl<'a> Searcher<'a> {
 /// What every search thread shares during one search.
 struct SearchContext<'a> {
     tt: &'a TranspositionTable,
+    tablebases: &'a Tablebases,
+    tb_config: TbConfig,
     shared: &'a SharedHistories,
     network: &'a Network,
     control: &'a SearchControl,
@@ -2856,6 +3101,8 @@ impl<'a> Searcher<'a> {
             hist: histories,
             shared: ctx.shared,
             tt: ctx.tt,
+            tb: ctx.tablebases,
+            tb_config: ctx.tb_config,
             network: ctx.network,
             control: ctx.control,
             settings: ctx.settings,
@@ -2929,6 +3176,7 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
         mut limits,
         root_moves,
         tt,
+        tablebases,
         network,
         settings,
         control,
@@ -2939,6 +3187,12 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
         manager,
         shared,
     } = state;
+
+    // Rank the root moves by tablebase result when the root is in the tables
+    // (C++ does this in start_thinking, before the search starts).
+    let mut root_moves: Vec<RootMove> = root_moves.into_iter().map(RootMove::new).collect();
+    let tb_config =
+        tablebases.rank_root_moves(settings.syzygy, &mut pos, &mut root_moves, false, &|| false);
 
     let us = pos.side_to_move();
     let game_ply = pos.game_ply();
@@ -2967,6 +3221,8 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
     let counters: Vec<ThreadCounters> = workers.iter().map(|_| ThreadCounters::default()).collect();
     let ctx = SearchContext {
         tt: &tt,
+        tablebases: &tablebases,
+        tb_config,
         shared,
         network: &network.network,
         control: &control,
@@ -2974,7 +3230,6 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
         listener: &*listener,
         threads: &counters,
     };
-    let root_moves: Vec<RootMove> = root_moves.into_iter().map(RootMove::new).collect();
     let (main_worker, helper_workers) = workers.split_first_mut().expect("at least one worker");
 
     std::thread::scope(|scope| {
@@ -3051,7 +3306,7 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
 
         // Send the PV if it changed since the last output, or came from a helper.
         if !uci_pv_sent || best != 0 {
-            s.output_pv(&pos, &best_moves, best_depth);
+            s.output_pv(&mut pos, &mut best_moves, best_depth);
         }
 
         let rm0 = &best_moves[0];

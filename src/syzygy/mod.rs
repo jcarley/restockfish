@@ -29,7 +29,6 @@ use crate::types::*;
 /// Maximum number of pieces supported.
 const TB_PIECES: usize = 7;
 /// Maximum DTZ supported times 2, large enough to deal with the Syzygy limit.
-#[allow(dead_code)] // Used by the search (next stage).
 const MAX_DTZ: i32 = 1 << 18;
 
 /// A WDL (win/draw/loss) result, from the side to move's point of view.
@@ -1292,7 +1291,6 @@ impl Tablebases {
 
     /// Ranks the root moves with the DTZ tables (C++ `root_probe`). Returns false if
     /// a probe failed or `time_abort` fired.
-    #[allow(dead_code)] // Used by the search (next stage).
     fn root_probe(
         &self,
         pos: &mut Position,
@@ -1374,7 +1372,6 @@ impl Tablebases {
 
     /// Ranks the root moves with the WDL tables, when DTZ tables are missing (C++
     /// `root_probe_wdl`). Returns false if a probe failed.
-    #[allow(dead_code)] // Used by the search (next stage).
     fn root_probe_wdl(
         &self,
         pos: &mut Position,
@@ -1413,7 +1410,6 @@ impl Tablebases {
 
     /// Ranks the root moves by tablebase result if the root is in the tables, and
     /// decides how the search probes (C++ `rank_root_moves`).
-    #[allow(dead_code)] // Used by the search (next stage).
     pub(crate) fn rank_root_moves(
         &self,
         options: TbOptions,
@@ -1474,7 +1470,6 @@ impl Tablebases {
 }
 
 /// The C++ `WDL_to_value[]`: TB scores for `Loss..=Win`.
-#[allow(dead_code)] // Used by the search (next stage).
 const WDL_TO_VALUE: [Value; 5] = [
     -VALUE_MATE + MAX_PLY + 1,
     VALUE_DRAW - 2,
