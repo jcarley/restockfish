@@ -14,6 +14,7 @@
 //!   history entries are relaxed atomics, updatable through those references.
 //! - `MovePicker::next_move` takes the position as an argument.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -29,7 +30,7 @@ use crate::movegen::{GenType, MoveList};
 use crate::movepick::MovePicker;
 use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
 use crate::nnue::network::Network;
-use crate::notation::format_move;
+use crate::notation::uci_move;
 use crate::position::Position;
 use crate::score::{Score, wdl};
 use crate::timeman::TimeManagement;
@@ -1024,10 +1025,11 @@ impl<'a> Searcher<'a> {
             } else {
                 &rm.pv
             };
-            let pv: Vec<String> = line
-                .iter()
-                .map(|&m| format_move(m, pos.is_chess960()))
-                .collect();
+            let mut pv = String::new();
+            for (k, &m) in line.iter().enumerate() {
+                let sep = if k == 0 { "" } else { " " };
+                write!(pv, "{sep}{}", uci_move(m, pos.is_chess960())).unwrap();
+            }
 
             debug_assert!(!(rm.inexact_lower && rm.inexact_upper));
             // Previous scores are exact, even though their flags may say otherwise.
@@ -1053,7 +1055,7 @@ impl<'a> Searcher<'a> {
                 nodes,
                 nps: nodes * 1000 / time as u64,
                 tb_hits,
-                pv: pv.join(" "),
+                pv,
                 hashfull: self.tt.hashfull(0),
             });
         }
@@ -1949,7 +1951,7 @@ impl<'a> Searcher<'a> {
             if root_node && self.is_main() && self.nodes > NODES_LIMIT_OUTPUT {
                 self.listener.on_iter(&InfoIteration {
                     depth,
-                    currmove: format_move(mv, pos.is_chess960()),
+                    currmove: uci_move(mv, pos.is_chess960()).to_string(),
                     currmovenumber: move_count as usize + self.pv_idx,
                 });
             }
@@ -2952,7 +2954,7 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
             depth: 0,
             score: Score::new(v, &pos),
         });
-        listener.on_bestmove(&format_move(Move::NONE, pos.is_chess960()), "");
+        listener.on_bestmove(&uci_move(Move::NONE, pos.is_chess960()).to_string(), "");
         return;
     }
 
@@ -3048,11 +3050,11 @@ pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
 
         let rm0 = &best_moves[0];
         let ponder = if rm0.pv.len() > 1 {
-            format_move(rm0.pv[1], pos.is_chess960())
+            uci_move(rm0.pv[1], pos.is_chess960()).to_string()
         } else {
             String::new()
         };
-        let bestmove = format_move(rm0.pv[0], pos.is_chess960());
+        let bestmove = uci_move(rm0.pv[0], pos.is_chess960()).to_string();
         listener.on_bestmove(&bestmove, &ponder);
     });
 }

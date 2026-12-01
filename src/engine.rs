@@ -375,7 +375,7 @@ impl Engine {
         let chess960 = pos.is_chess960();
         Ok(divide(&mut pos, depth)
             .into_iter()
-            .map(|(m, n)| (notation::format_move(m, chess960), n))
+            .map(|(m, n)| (notation::uci_move(m, chess960).to_string(), n))
             .collect())
     }
 

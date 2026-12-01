@@ -779,7 +779,7 @@ impl Position {
         let ep = if ep == Square::NONE {
             "-".to_string()
         } else {
-            notation::square(ep)
+            notation::square(ep).to_string()
         };
         let full_move = 1 + (self.game_ply - i32::from(self.side_to_move == Color::BLACK)) / 2;
         s + &format!(" {ep} {} {full_move}", self.st().rule50)
@@ -2196,7 +2196,7 @@ mod tests {
         MoveList::new(pos, GenType::Legal)
             .iter()
             .copied()
-            .find(|&m| notation::format_move(m, pos.is_chess960()) == uci_move)
+            .find(|&m| notation::uci_move(m, pos.is_chess960()).to_string() == uci_move)
             .unwrap_or_else(|| panic!("{uci_move} is not legal in {}", pos.fen()))
     }
 

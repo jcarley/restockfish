@@ -13,7 +13,7 @@
 
 use crate::attacks::{attacks, between_bb, pawn_attacks};
 use crate::movegen::{GenType, MoveList};
-use crate::notation::format_move;
+use crate::notation::uci_move;
 use crate::position::Position;
 use crate::types::{CastlingRights, Color, Move, MoveType, Piece, PieceType, Rank, Square};
 
@@ -214,7 +214,7 @@ fn crosscheck(pos: &mut Position, tracked: &Tracked, depth: i32, line: &mut Vec<
         let fmt = |v: &[Move]| -> Vec<String> {
             let mut s: Vec<String> = v
                 .iter()
-                .map(|&m| format_move(m, pos.is_chess960()))
+                .map(|&m| uci_move(m, pos.is_chess960()).to_string())
                 .collect();
             s.sort();
             s
@@ -232,7 +232,7 @@ fn crosscheck(pos: &mut Position, tracked: &Tracked, depth: i32, line: &mut Vec<
         return;
     }
     for m in generated {
-        line.push(format_move(m, pos.is_chess960()));
+        line.push(uci_move(m, pos.is_chess960()).to_string());
         let next = tracked.after(pos, m);
         pos.do_move(m);
         crosscheck(pos, &next, depth - 1, line);
