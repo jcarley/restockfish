@@ -1,0 +1,75 @@
+// Restockfish, a Rust port of Stockfish, a UCI chess playing engine derived from Glaurung 2.1
+// Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS file)
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The search must reproduce Stockfish exactly: replays `data/search_script.txt` and
+//! compares every `info depth` line and best move with the output of the C++ engine
+//! (`data/search_golden.txt`, `time` and `nps` removed). Covers persistence of the
+//! histories across searches, `ucinewgame`, MultiPV, WDL and Chess960.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Removes the timing-dependent fields of an `info` line.
+fn strip_timing(line: &str) -> String {
+    let mut out = Vec::new();
+    let mut tokens = line.split(' ');
+    while let Some(t) = tokens.next() {
+        if t == "time" || t == "nps" {
+            tokens.next();
+        } else {
+            out.push(t);
+        }
+    }
+    out.join(" ")
+}
+
+#[test]
+fn search_output_matches_stockfish() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join("nn-1a298aa575a0.nnue").exists() {
+        eprintln!("skipping: network file not found");
+        return;
+    }
+    let script = std::fs::read_to_string(root.join("tests/data/search_script.txt")).unwrap();
+    let golden = std::fs::read_to_string(root.join("tests/data/search_golden.txt")).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restockfish"))
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn engine");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut got = Vec::new();
+    for cmd in script.lines() {
+        writeln!(stdin, "{cmd}").unwrap();
+        stdin.flush().unwrap();
+        if !cmd.starts_with("go") {
+            continue;
+        }
+        // EOF would stop the search, so read its output before sending more.
+        loop {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "engine exited");
+            let line = line.trim_end();
+            if line.starts_with("info depth") || line.starts_with("bestmove") {
+                got.push(strip_timing(line));
+            }
+            if line.starts_with("bestmove") {
+                break;
+            }
+        }
+    }
+    writeln!(stdin, "quit").unwrap();
+    child.wait().unwrap();
+
+    let expected: Vec<&str> = golden.lines().collect();
+    for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+        assert_eq!(g, e, "line {}", i + 1);
+    }
+    assert_eq!(got.len(), expected.len());
+}

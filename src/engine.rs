@@ -10,8 +10,9 @@
 use std::thread::JoinHandle;
 
 use crate::evaluate;
+use crate::history::SharedHistories;
 use crate::movegen::{GenType, MoveList};
-use crate::search::{self, SearchControl, SearchJob, SearchListener};
+use crate::search::{self, SearchControl, SearchJob, SearchListener, SearchManager, Worker};
 use crate::tt::TranspositionTable;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,8 +88,20 @@ pub struct Engine {
     /// Shared with the search thread(s); replaced (not mutated) on resize.
     tt: Arc<TranspositionTable>,
     control: Arc<SearchControl>,
+    /// Histories shared by the search threads.
+    shared: Arc<SharedHistories>,
+    /// Search state kept between searches; `None` means "build afresh and cleared at
+    /// the next `go`" (new game or new network, C++ `ThreadPool::clear`). While a
+    /// search runs, the search thread owns it and returns it when joined.
+    search_state: Option<Box<SearchState>>,
     /// The running (or finished but not yet joined) search, if any.
-    search_thread: Option<JoinHandle<()>>,
+    search_thread: Option<JoinHandle<Box<SearchState>>>,
+}
+
+/// The persistent state of the (single) search thread.
+struct SearchState {
+    worker: Worker,
+    manager: SearchManager,
 }
 
 impl Drop for Engine {
@@ -137,6 +150,8 @@ impl Engine {
             network: None,
             tt: Arc::new(TranspositionTable::new(16)),
             control: Arc::default(),
+            shared: Arc::new(SharedHistories::new(1)),
+            search_state: None,
             search_thread: None,
         };
         // C++ loads the default (embedded) network at startup; here it's read from the
@@ -189,7 +204,10 @@ impl Engine {
         let candidates =
             std::iter::once(PathBuf::from(name)).chain(binary_dir.map(|d| d.join(name)));
         if let Some(net) = candidates.into_iter().find_map(|path| load_file(&path)) {
+            self.wait_for_search_finished();
             self.network = Some((net, name.to_string()));
+            // C++ `load_network` clears the threads (caches hold network weights).
+            self.search_state = None;
         }
     }
 
@@ -348,18 +366,37 @@ impl Engine {
             root_moves = MoveList::new(&self.pos, GenType::Legal).to_vec();
         }
 
+        let (network, _) = self.network.as_ref().expect("verify_network succeeded");
+        let network = Arc::clone(network);
+        let mut state = self.search_state.take().unwrap_or_else(|| {
+            let mut worker = Worker::new(&network.network);
+            worker.clear(&self.shared, &network.network);
+            Box::new(SearchState {
+                worker,
+                manager: SearchManager::default(),
+            })
+        });
+        state.manager.start();
+
         let job = SearchJob {
             pos: self.pos.clone(),
             limits,
             root_moves,
             tt: Arc::clone(&self.tt),
+            shared: Arc::clone(&self.shared),
+            network,
+            settings: self.settings.clone(),
             control: Arc::clone(&self.control),
             listener,
         };
         let handle = std::thread::Builder::new()
             .name("search".into())
             .stack_size(SEARCH_STACK_SIZE)
-            .spawn(move || search::start_searching(job))
+            .spawn(move || {
+                let SearchState { worker, manager } = &mut *state;
+                search::start_searching(job, worker, manager);
+                state
+            })
             .expect("failed to spawn the search thread");
         self.search_thread = Some(handle);
     }
@@ -377,15 +414,16 @@ impl Engine {
     /// Blocks until the current search, if any, has finished.
     pub fn wait_for_search_finished(&mut self) {
         if let Some(handle) = self.search_thread.take() {
-            handle.join().expect("search thread panicked");
+            self.search_state = Some(handle.join().expect("search thread panicked"));
         }
     }
 
     /// `ucinewgame` / `Clear Hash`: waits for the search, then clears the
-    /// transposition table (search histories will follow with the search port).
+    /// transposition table, histories, caches and time-management state.
     pub fn search_clear(&mut self) {
         self.wait_for_search_finished();
         self.tt.clear();
+        self.search_state = None;
     }
 }
 
@@ -481,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn go_placeholder_and_unknown_options() {
+    fn go_reports_through_the_listener_and_unknown_options() {
         struct Capture(Mutex<Vec<(String, String)>>);
         impl SearchListener for Capture {
             fn on_bestmove(&self, best: &str, ponder: &str) {
@@ -491,18 +529,27 @@ mod tests {
         let capture = Arc::new(Capture(Mutex::new(Vec::new())));
 
         let mut e = Engine::new();
-        e.go(Limits::default(), capture.clone());
-        e.wait_for_search_finished();
+        if e.verify_network().is_ok() {
+            // Golden result from the C++ engine.
+            let depth1 = Limits {
+                depth: 1,
+                ..Limits::default()
+            };
+            e.go(depth1, capture.clone());
+            e.wait_for_search_finished();
+            assert_eq!(
+                capture.0.lock().unwrap().pop(),
+                Some(("d2d4".to_string(), String::new()))
+            );
+        }
+        // Without legal moves, the search answers at once (unlimited search).
         e.set_position("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", &[])
             .unwrap();
         e.go(Limits::default(), capture.clone());
         e.wait_for_search_finished();
         assert_eq!(
-            *capture.0.lock().unwrap(),
-            [
-                ("a2a3".to_string(), String::new()),
-                ("(none)".to_string(), String::new())
-            ]
+            capture.0.lock().unwrap().pop(),
+            Some(("(none)".to_string(), String::new()))
         );
         assert_eq!(
             e.setoption("name Bogus value 1"),

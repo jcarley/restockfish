@@ -136,6 +136,38 @@ pub fn new_continuation_correction_history() -> Box<ContinuationCorrectionHistor
     heap_array(|| std::array::from_fn(|_| std::array::from_fn(|_| stats())))
 }
 
+/// The histories each search thread keeps for itself (fields of the C++ `Worker`).
+pub struct ThreadHistories {
+    pub main: Box<ButterflyHistory>,
+    pub low_ply: Box<LowPlyHistory>,
+    pub capture: Box<CapturePieceToHistory>,
+    pub continuation_correction: Box<ContinuationCorrectionHistory>,
+    pub tt_move: TTMoveHistory,
+}
+
+impl Default for ThreadHistories {
+    fn default() -> Self {
+        ThreadHistories {
+            main: new_butterfly_history(),
+            low_ply: new_low_ply_history(),
+            capture: new_capture_history(),
+            continuation_correction: new_continuation_correction_history(),
+            tt_move: Stat::default(),
+        }
+    }
+}
+
+impl ThreadHistories {
+    /// Initial values for a new game (part of C++ `Worker::clear`). The low-ply
+    /// history isn't reset here; it is refilled at the start of every search.
+    pub fn clear(&self) {
+        self.main.fill(-5);
+        self.capture.fill(-742);
+        self.tt_move.set(0);
+        self.continuation_correction.fill(5);
+    }
+}
+
 /// Correction of the static evaluation by pawn, minor-piece and per-color non-pawn
 /// structure, for one side to move.
 #[derive(Default)]
@@ -188,6 +220,15 @@ impl SharedHistories {
             pawn_history: (0..PAWN_HISTORY_BASE_SIZE * thread_count)
                 .map(|_| std::array::from_fn(|_| stats()))
                 .collect(),
+        }
+    }
+
+    /// Initial values for a new game (the shared part of C++ `Worker::clear`).
+    pub fn clear(&self) {
+        self.correction_history.fill(-5);
+        self.pawn_history.fill(-1338);
+        for block in self.continuation_history.iter().flatten() {
+            block.fill(-586);
         }
     }
 

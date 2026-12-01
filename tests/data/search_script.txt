@@ -1,0 +1,29 @@
+setoption name Hash value 16
+position startpos
+go depth 10
+position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1
+go depth 8
+position fen 4k3/8/8/8/8/8/8/4K2R b K - 0 1
+go depth 9
+ucinewgame
+position fen 8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1
+go depth 10
+position fen rr2qbk1/6p1/1n2pp1p/1p1P4/p3P3/1P1QBN1P/5PP1/R2R2K1 w - - 0 32
+go depth 8
+ucinewgame
+position fen 2k5/7R/4p3/2P3P1/b1P2K2/4N3/8/6r1 w - - 1 51
+go depth 9
+ucinewgame
+position fen r2qkb1r/p1pbpppp/2n2n2/8/2pP4/2N2N2/1PQ1PPPP/R1B1KB1R w KQkq - 2 8
+go depth 7
+ucinewgame
+position fen 8/1b1nk3/1r2p1pp/2r5/2BNpPPP/1P6/2P5/2K1R1R1 w - - 1 29
+go depth 7
+ucinewgame
+setoption name MultiPV value 3
+setoption name UCI_ShowWDL value true
+position startpos moves e2e4 e7e5 g1f3
+go depth 8
+setoption name UCI_Chess960 value true
+position fen bqnb1rkr/pp3ppp/3ppn2/2p5/5P2/P2P4/NPP1P1PP/BQ1BNRKR w HFhf - 2 9
+go depth 7

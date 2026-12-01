@@ -96,8 +96,10 @@ pub fn partial_insertion_sort(moves: &mut [ExtMove], limit: i32) {
 /// Quiet moves scoring at most this are "bad" and tried after the bad captures.
 const GOOD_QUIET_THRESHOLD: i32 = -14000;
 
+/// The position isn't stored: the search makes and unmakes moves on it between
+/// calls, so it is passed to [`MovePicker::next_move`] instead (it must be the same
+/// position the picker was created for).
 pub struct MovePicker<'a> {
-    pos: &'a Position,
     main_history: Option<&'a ButterflyHistory>,
     low_ply_history: Option<&'a LowPlyHistory>,
     capture_history: &'a CapturePieceToHistory,
@@ -124,7 +126,7 @@ impl<'a> MovePicker<'a> {
     /// evasions when in check. The TT move is used only if pseudo-legal.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        pos: &'a Position,
+        pos: &Position,
         tt_move: Move,
         depth: Depth,
         main_history: &'a ButterflyHistory,
@@ -145,7 +147,6 @@ impl<'a> MovePicker<'a> {
         MovePicker {
             stage: if usable_tt { first } else { first.next() },
             ..Self::empty(
-                pos,
                 tt_move,
                 capture_history,
                 continuation_history,
@@ -159,7 +160,7 @@ impl<'a> MovePicker<'a> {
 
     /// Move picker for ProbCut: captures whose SEE is at least `threshold`.
     pub fn new_probcut(
-        pos: &'a Position,
+        pos: &Position,
         tt_move: Move,
         threshold: i32,
         capture_history: &'a CapturePieceToHistory,
@@ -173,12 +174,11 @@ impl<'a> MovePicker<'a> {
             } else {
                 Stage::ProbcutInit
             },
-            ..Self::empty(pos, tt_move, capture_history, &[], 0, 0, threshold)
+            ..Self::empty(tt_move, capture_history, &[], 0, 0, threshold)
         }
     }
 
     fn empty(
-        pos: &'a Position,
         tt_move: Move,
         capture_history: &'a CapturePieceToHistory,
         continuation_history: &'a [&'a PieceToHistory],
@@ -187,7 +187,6 @@ impl<'a> MovePicker<'a> {
         threshold: i32,
     ) -> MovePicker<'a> {
         MovePicker {
-            pos,
             main_history: None,
             low_ply_history: None,
             capture_history,
@@ -227,8 +226,7 @@ impl<'a> MovePicker<'a> {
 
     /// Generates moves of `gen_type` into the buffer at `self.cur` and scores them;
     /// returns the end index.
-    fn score(&mut self, gen_type: GenType) -> usize {
-        let pos = self.pos;
+    fn score(&mut self, pos: &Position, gen_type: GenType) -> usize {
         let us = pos.side_to_move();
         let list = MoveList::new(pos, gen_type);
 
@@ -309,9 +307,13 @@ impl<'a> MovePicker<'a> {
 
     /// Returns the next move from `cur..end_cur` passing `filter`, skipping the TT
     /// move (already emitted). `filter` may rearrange the buffer (it gets `self`).
-    fn select(&mut self, mut filter: impl FnMut(&mut Self) -> bool) -> Move {
+    fn select(
+        &mut self,
+        pos: &Position,
+        mut filter: impl FnMut(&mut Self, &Position) -> bool,
+    ) -> Move {
         while self.cur < self.end_cur {
-            if self.moves[self.cur].mv != self.tt_move && filter(self) {
+            if self.moves[self.cur].mv != self.tt_move && filter(self, pos) {
                 self.cur += 1;
                 return self.moves[self.cur - 1].mv;
             }
@@ -321,7 +323,7 @@ impl<'a> MovePicker<'a> {
     }
 
     /// The next pseudo-legal move, or `Move::NONE` when there are no more.
-    pub fn next_move(&mut self) -> Move {
+    pub fn next_move(&mut self, pos: &Position) -> Move {
         loop {
             match self.stage {
                 Stage::MainTt | Stage::EvasionTt | Stage::QsearchTt | Stage::ProbcutTt => {
@@ -332,7 +334,7 @@ impl<'a> MovePicker<'a> {
                 Stage::CaptureInit | Stage::ProbcutInit | Stage::QcaptureInit => {
                     self.cur = 0;
                     self.end_bad_captures = 0;
-                    self.end_cur = self.score(GenType::Captures);
+                    self.end_cur = self.score(pos, GenType::Captures);
                     self.end_captures = self.end_cur;
                     partial_insertion_sort(&mut self.moves[self.cur..self.end_cur], i32::MIN);
                     self.stage = self.stage.next();
@@ -340,9 +342,9 @@ impl<'a> MovePicker<'a> {
 
                 Stage::GoodCapture => {
                     // Captures failing SEE are moved to the front, as bad captures.
-                    let m = self.select(|p| {
+                    let m = self.select(pos, |p, pos| {
                         let em = p.moves[p.cur];
-                        if p.pos.see_ge(em.mv, -em.value / 18) {
+                        if pos.see_ge(em.mv, -em.value / 18) {
                             return true;
                         }
                         p.moves.swap(p.end_bad_captures, p.cur);
@@ -358,7 +360,7 @@ impl<'a> MovePicker<'a> {
                 Stage::QuietInit => {
                     if !self.skip_quiets {
                         // Quiets go right after the captures (cur == end_captures here).
-                        self.end_cur = self.score(GenType::Quiets);
+                        self.end_cur = self.score(pos, GenType::Quiets);
                         self.end_generated = self.end_cur;
                         partial_insertion_sort(
                             &mut self.moves[self.cur..self.end_cur],
@@ -370,7 +372,8 @@ impl<'a> MovePicker<'a> {
 
                 Stage::GoodQuiet => {
                     if !self.skip_quiets {
-                        let m = self.select(|p| p.moves[p.cur].value > GOOD_QUIET_THRESHOLD);
+                        let m =
+                            self.select(pos, |p, _| p.moves[p.cur].value > GOOD_QUIET_THRESHOLD);
                         if m.is_some() {
                             return m;
                         }
@@ -382,7 +385,7 @@ impl<'a> MovePicker<'a> {
                 }
 
                 Stage::BadCapture => {
-                    let m = self.select(|_| true);
+                    let m = self.select(pos, |_, _| true);
                     if m.is_some() {
                         return m;
                     }
@@ -396,22 +399,22 @@ impl<'a> MovePicker<'a> {
                     if self.skip_quiets {
                         return Move::NONE;
                     }
-                    return self.select(|p| p.moves[p.cur].value <= GOOD_QUIET_THRESHOLD);
+                    return self.select(pos, |p, _| p.moves[p.cur].value <= GOOD_QUIET_THRESHOLD);
                 }
 
                 Stage::EvasionInit => {
                     self.cur = 0;
-                    self.end_cur = self.score(GenType::Evasions);
+                    self.end_cur = self.score(pos, GenType::Evasions);
                     self.end_generated = self.end_cur;
                     partial_insertion_sort(&mut self.moves[self.cur..self.end_cur], i32::MIN);
                     self.stage = Stage::Evasion;
                 }
 
-                Stage::Evasion | Stage::Qcapture => return self.select(|_| true),
+                Stage::Evasion | Stage::Qcapture => return self.select(pos, |_, _| true),
 
                 Stage::Probcut => {
                     let threshold = self.threshold;
-                    return self.select(|p| p.pos.see_ge(p.moves[p.cur].mv, threshold));
+                    return self.select(pos, |p, pos| pos.see_ge(p.moves[p.cur].mv, threshold));
                 }
             }
         }
@@ -496,10 +499,10 @@ mod tests {
         h
     }
 
-    fn drain(mp: &mut MovePicker) -> Vec<Move> {
+    fn drain(mp: &mut MovePicker, pos: &Position) -> Vec<Move> {
         let mut out = Vec::new();
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(pos);
             if m == Move::NONE {
                 return out;
             }
@@ -544,7 +547,12 @@ mod tests {
 
             // Try with no TT move, each real move as the TT move, and a bogus one.
             let mut tt_moves = vec![Move::NONE, Move::new(Square::A1, Square::H8)];
-            tt_moves.extend(pseudo_legal.iter().copied().filter(|_| rng.rand().is_multiple_of(4)));
+            tt_moves.extend(
+                pseudo_legal
+                    .iter()
+                    .copied()
+                    .filter(|_| rng.rand().is_multiple_of(4)),
+            );
 
             for &tt in &tt_moves {
                 let usable = tt.is_some() && pos.pseudo_legal(tt);
@@ -555,7 +563,7 @@ mod tests {
                 };
 
                 // Main search: all pseudo-legal moves, the TT move first.
-                let got = drain(&mut new(5));
+                let got = drain(&mut new(5), &pos);
                 assert_eq!(
                     sorted(got.clone()),
                     sorted(pseudo_legal.clone()),
@@ -571,7 +579,7 @@ mod tests {
                     expected.push(tt);
                 }
                 assert_eq!(
-                    sorted(drain(&mut new(0))),
+                    sorted(drain(&mut new(0), &pos)),
                     sorted(expected),
                     "qsearch {fen}"
                 );
@@ -585,7 +593,7 @@ mod tests {
                         expected.push(tt);
                     }
                     assert_eq!(
-                        sorted(drain(&mut mp)),
+                        sorted(drain(&mut mp, &pos)),
                         sorted(expected),
                         "skip quiets {fen}"
                     );
@@ -602,7 +610,7 @@ mod tests {
                             expected.push(tt);
                         }
                         assert_eq!(
-                            sorted(drain(&mut mp)),
+                            sorted(drain(&mut mp, &pos)),
                             sorted(expected),
                             "probcut {threshold} {fen}"
                         );
@@ -632,7 +640,7 @@ mod tests {
         // The first moves are captures that pass the SEE test, in descending score.
         let mut last_score = i32::MAX;
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(&pos);
             if !pos.capture_stage(m) {
                 break;
             }

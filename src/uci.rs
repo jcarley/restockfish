@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::engine::{Engine, Limits};
 use crate::position::START_FEN;
-use crate::search::SearchListener;
+use crate::search::{InfoFull, InfoIteration, InfoShort, SearchListener};
 use crate::types::Color;
 
 /// Engine name and version as reported by `uci` (C++ `engine_version_info`).
@@ -158,6 +158,44 @@ struct UciListener {
 }
 
 impl SearchListener for UciListener {
+    fn on_update_no_moves(&self, info: &InfoShort) {
+        self.out.line(&format!(
+            "info depth {} score {}",
+            info.depth,
+            info.score.uci()
+        ));
+    }
+
+    fn on_update_full(&self, info: &InfoFull) {
+        let mut s = format!(
+            "info depth {} seldepth {} multipv {} score {}",
+            info.depth,
+            info.sel_depth,
+            info.multi_pv,
+            info.score.uci()
+        );
+        if !info.bound.is_empty() {
+            s.push(' ');
+            s.push_str(info.bound);
+        }
+        if let Some(wdl) = &info.wdl {
+            s.push_str(" wdl ");
+            s.push_str(wdl);
+        }
+        s.push_str(&format!(
+            " nodes {} nps {} hashfull {} tbhits {} time {} pv {}",
+            info.nodes, info.nps, info.hashfull, info.tb_hits, info.time_ms, info.pv
+        ));
+        self.out.line(&s);
+    }
+
+    fn on_iter(&self, info: &InfoIteration) {
+        self.out.line(&format!(
+            "info depth {} currmove {} currmovenumber {}",
+            info.depth, info.currmove, info.currmovenumber
+        ));
+    }
+
     fn on_bestmove(&self, bestmove: &str, ponder: &str) {
         if ponder.is_empty() {
             self.out.line(&format!("bestmove {bestmove}"));
@@ -360,7 +398,6 @@ impl UciEngine {
             return Ok(());
         }
 
-        self.info_string("search is not implemented yet; playing the first legal move");
         let listener = Arc::new(UciListener {
             out: self.out.clone(),
         });
@@ -498,13 +535,35 @@ mod tests {
     }
 
     #[test]
-    fn go_plays_first_legal_move() {
-        let (out, _) = run_script("position startpos\ngo depth 5\n");
-        assert!(out.contains("info string search is not implemented yet"));
-        assert!(out.ends_with("bestmove a2a3\n"));
-
+    fn go_searches_like_stockfish() {
+        // No legal moves: no network needed.
         let (out, _) = run_script("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1\ngo\n");
-        assert!(out.ends_with("bestmove (none)\n"));
+        assert!(
+            out.ends_with("info depth 0 score mate 0\nbestmove (none)\n"),
+            "{out}"
+        );
+
+        if default_net().is_none() {
+            return;
+        }
+        // Golden output from the C++ engine (time and nps vary).
+        let mut s = Session::new();
+        s.send("position startpos");
+        s.send("go depth 5");
+        s.uci.engine.wait_for_search_finished();
+        let out = s.output();
+        let last: Vec<&str> = out.lines().rev().take(2).collect();
+        assert_eq!(last[0], "bestmove e2e4 ponder c7c6");
+        let info = last[1];
+        assert!(
+            info.starts_with("info depth 5 seldepth 7 multipv 1 score cp 19 nodes 1692 nps "),
+            "{info}"
+        );
+        assert!(
+            info.ends_with(" pv e2e4 c7c6 g1f3 d7d5 e4d5 c6d5")
+                && info.contains(" hashfull 0 tbhits 0 time "),
+            "{info}"
+        );
     }
 
     #[test]
@@ -697,7 +756,12 @@ mod tests {
 
         s.send("stop");
         s.uci.engine.wait_for_search_finished();
-        assert!(s.output().ends_with("bestmove a2a3\n"));
+        // Where the search stops depends on timing.
+        let out = s.output();
+        assert!(
+            out.lines().last().unwrap().starts_with("bestmove "),
+            "{out}"
+        );
         assert_eq!(s.bestmove_count(), 1);
     }
 
@@ -745,7 +809,7 @@ mod tests {
         s.send("go depth 1");
         s.send("setoption name MultiPV value 2"); // waits for the search
         assert_eq!(s.bestmove_count(), 2);
-        assert!(s.output().ends_with("bestmove a7a6\n"), "{}", s.output());
+        assert!(s.output().ends_with("bestmove e7e5\n"), "{}", s.output());
         assert_eq!(s.uci.engine.settings().multi_pv, 2);
     }
 }
