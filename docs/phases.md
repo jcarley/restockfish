@@ -10,7 +10,7 @@ reference source is at `/Users/jcarley/Downloads/stockfish/src`.
 | 1st | 2. Embedding the network in the binary | small | ✅ Complete |
 | 2nd | 5. Deferred tidy-ups | small to medium | ✅ Complete |
 | 3rd | 1. Syzygy endgame tablebases | large | ✅ Complete |
-| 4th | 4. Remaining options and small features | small | Not started |
+| 4th | 4. Remaining options and small features | small | ✅ Complete |
 | 5th | 3. Hand-written vector code for the network (SIMD) | medium to large | Not started |
 
 Why this order:
