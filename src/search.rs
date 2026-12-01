@@ -15,8 +15,8 @@
 //! - `MovePicker::next_move` takes the position as an argument.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Instant;
 
 use crate::engine::Settings;
@@ -234,6 +234,24 @@ impl Worker {
     pub fn clear(&mut self, network: &Network) {
         self.histories.clear();
         self.caches.clear(&network.feature_transformer);
+    }
+}
+
+/// When the debug statistics were last printed (C++ `check_time`'s static
+/// `lastInfoTime`), in milliseconds on the [`millis_since_start`] clock. Starts at
+/// the first time it's needed, like the C++ static's initialization.
+static LAST_INFO_TIME: LazyLock<AtomicI64> =
+    LazyLock::new(|| AtomicI64::new(millis_since_start(Instant::now())));
+
+/// Milliseconds from the process's first use of this clock to `t` (the C++
+/// `TimePoint` clock, for comparing instants across searches).
+fn millis_since_start(t: Instant) -> i64 {
+    static BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let base = *BASE;
+    if t >= base {
+        t.duration_since(base).as_millis() as i64
+    } else {
+        -(base.duration_since(t).as_millis() as i64)
     }
 }
 
@@ -988,6 +1006,14 @@ impl<'a> Searcher<'a> {
         };
 
         let elapsed = self.elapsed();
+
+        // Print the debug statistics about once per second of search time.
+        let tick = millis_since_start(self.limits.start_time) + elapsed;
+        let last = LAST_INFO_TIME.load(Ordering::Relaxed);
+        if tick - last >= 1000 {
+            LAST_INFO_TIME.store(tick, Ordering::Relaxed);
+            crate::misc::dbg_print();
+        }
 
         // Don't stop pondering until the GUI says so.
         if self.control.pondering() {

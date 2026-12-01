@@ -17,6 +17,7 @@ mod movegen_crosscheck;
 pub mod movepick;
 pub mod nnue;
 pub mod notation;
+pub mod numa;
 pub mod perft;
 pub mod position;
 pub mod score;

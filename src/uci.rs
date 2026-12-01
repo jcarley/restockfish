@@ -42,25 +42,6 @@ pub fn compiler_info() -> String {
     )
 }
 
-/// Formats a non-negative `x` like a default C++ `ostream` (`%g` with 6
-/// significant digits, trailing zeros removed).
-fn format_like_ostream(x: f64) -> String {
-    if x == 0.0 {
-        return "0".to_string();
-    }
-    let int_digits = (x.abs().log10().floor() as i32 + 1).max(1);
-    if int_digits > 6 {
-        // Not reached for search times; C++ would switch to exponent notation.
-        return format!("{x:e}");
-    }
-    let s = format!("{:.*}", (6 - int_digits) as usize, x);
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s
-    }
-}
-
 /// Parses the arguments of a `go` command. On a missing or non-numeric argument,
 /// returns the offending keyword (C++ treats it as a critical error).
 pub fn parse_limits(args: &str) -> Result<Limits, String> {
@@ -137,11 +118,42 @@ pub enum Flow {
 /// lock, so lines from the UCI thread and the search thread never interleave (C++
 /// `sync_cout`).
 #[derive(Clone)]
-pub struct Output(Arc<Mutex<Box<dyn Write + Send>>>);
+pub struct Output(Arc<Mutex<OutputInner>>);
+
+struct OutputInner {
+    out: Box<dyn Write + Send>,
+    /// The `Debug Log File`, if logging.
+    log: Option<std::fs::File>,
+    /// The last byte logged: a prefix starts each line (C++ keeps this across log
+    /// files too).
+    last_logged: u8,
+}
+
+impl OutputInner {
+    /// Logs `bytes`, starting each line with `prefix` (C++ `Tie::log`).
+    fn log(&mut self, prefix: &[u8; 3], bytes: &[u8]) {
+        let Some(file) = &mut self.log else {
+            return;
+        };
+        let mut logged = Vec::with_capacity(bytes.len() + 3);
+        for &b in bytes {
+            if self.last_logged == b'\n' {
+                logged.extend_from_slice(prefix);
+            }
+            logged.push(b);
+            self.last_logged = b;
+        }
+        let _ = file.write_all(&logged);
+    }
+}
 
 impl Output {
     pub fn new(writer: impl Write + Send + 'static) -> Output {
-        Output(Arc::new(Mutex::new(Box::new(writer))))
+        Output(Arc::new(Mutex::new(OutputInner {
+            out: Box::new(writer),
+            log: None,
+            last_logged: b'\n',
+        })))
     }
 
     pub fn stdout() -> Output {
@@ -164,12 +176,42 @@ impl Output {
         (Output::new(Shared(Arc::clone(&data))), data)
     }
 
-    /// Writes `s` and a newline, then flushes. A closed stdout (e.g. the GUI went away)
-    /// isn't worth crashing over, so errors are ignored.
+    /// Writes `s` and a newline, then flushes; logs it as engine output (`<< `). A
+    /// closed stdout (e.g. the GUI went away) isn't worth crashing over, so errors
+    /// are ignored.
     pub fn line(&self, s: &str) {
-        let mut w = self.0.lock().unwrap();
-        let _ = writeln!(w, "{s}");
-        let _ = w.flush();
+        let mut inner = self.0.lock().unwrap();
+        let text = format!("{s}\n");
+        let _ = inner.out.write_all(text.as_bytes());
+        let _ = inner.out.flush();
+        inner.log(b"<< ", text.as_bytes());
+    }
+
+    /// Logs a line read from the GUI (`>> `), as read (with its newline, if any).
+    pub fn log_input(&self, raw: &[u8]) {
+        self.0.lock().unwrap().log(b">> ", raw);
+    }
+
+    /// Starts logging input and output to `path` (truncating it), or stops if `path`
+    /// is empty; a previous log is closed first (C++ `start_logger`). Fails with
+    /// C++'s message if the file can't be created.
+    pub fn start_log(&self, path: &str) -> Result<(), String> {
+        let mut inner = self.0.lock().unwrap();
+        inner.log = None;
+        if path.is_empty() {
+            return Ok(());
+        }
+        match std::fs::File::create(path) {
+            Ok(f) => {
+                inner.log = Some(f);
+                Ok(())
+            }
+            // C++ prints the path quoted, as std::filesystem::path does.
+            Err(_) => Err(format!(
+                "Unable to open debug log file \"{}\"",
+                path.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
+        }
     }
 }
 
@@ -348,6 +390,7 @@ impl UciEngine {
             let cmd = match input.read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => "quit".to_string(),
                 Ok(_) => {
+                    self.out.log_input(&buf);
                     if buf.last() == Some(&b'\n') {
                         buf.pop();
                     }
@@ -394,10 +437,7 @@ impl UciEngine {
                 self.line("uciok");
                 Ok(())
             }
-            "setoption" => {
-                self.setoption(rest);
-                Ok(())
-            }
+            "setoption" => self.setoption(rest),
             "go" => {
                 // Sent after `go` for old GUIs and python-chess.
                 let numa = self.engine.numa_config_information();
@@ -490,11 +530,26 @@ impl UciEngine {
         }
     }
 
-    fn setoption(&mut self, args: &str) {
+    fn setoption(&mut self, args: &str) -> Result<(), Failure> {
         self.engine.wait_for_search_finished();
-        if let Some(msg) = self.engine.setoption(args) {
+        let (msg, changed) = self.engine.setoption_reporting(args);
+        if let Some(msg) = msg {
             self.line(&msg);
         }
+        // Like C++, (re)start logging on every set, even to the same file.
+        if changed.as_deref() == Some("Debug Log File") {
+            let path = self
+                .engine
+                .options()
+                .get("Debug Log File")
+                .as_str()
+                .to_string();
+            if let Err(message) = self.out.start_log(&path) {
+                eprintln!("{message}");
+                return Err(Failure::Terminate);
+            }
+        }
+        Ok(())
     }
 
     fn eval(&mut self) -> Result<(), Failure> {
@@ -570,7 +625,7 @@ impl UciEngine {
                         self.eval()?;
                     }
                 }
-                "setoption" => self.setoption(rest),
+                "setoption" => self.setoption(rest)?,
                 "position" => self.position(rest)?,
                 "ucinewgame" => {
                     self.search_clear(); // may take a while
@@ -582,6 +637,7 @@ impl UciEngine {
 
         // + 1 avoids dividing by zero.
         let elapsed = start.elapsed().as_millis() as u64 + 1;
+        crate::misc::dbg_print();
         eprintln!(
             "\n===========================\n\
              Total time (ms) : {elapsed}\n\
@@ -614,9 +670,9 @@ impl UciEngine {
             .filter(|c| c.starts_with("go "))
             .count();
 
-        self.setoption(&format!("name Threads value {}", setup.threads));
-        self.setoption(&format!("name Hash value {}", setup.tt_size));
-        self.setoption("name UCI_Chess960 value false");
+        self.setoption(&format!("name Threads value {}", setup.threads))?;
+        self.setoption(&format!("name Hash value {}", setup.tt_size))?;
+        self.setoption("name UCI_Chess960 value false")?;
         // C++ verifies (silently) at each go; check once, up front.
         if self.engine.verify_network().is_err() {
             return Err(Failure::Terminate);
@@ -673,7 +729,12 @@ impl UciEngine {
         }
 
         let (total_time, nodes) = listener.totals();
+        let binding = match self.engine.thread_binding_information() {
+            b if b.is_empty() => "none".to_string(),
+            b => b,
+        };
         let total_ms = (total_time.as_millis() as u64).max(1);
+        crate::misc::dbg_print();
         eprintln!();
         eprintln!(
             "===========================\n\
@@ -683,7 +744,7 @@ impl UciEngine {
              Filled invocation          : speedtest {}\n\
              Available processors       : {}\n\
              Thread count               : {}\n\
-             Thread binding             : none\n\
+             Thread binding             : {}\n\
              TT size [MiB]              : {}\n\
              Hash max, avg [per mille]  : \n    \
              single search          : {}, {}\n    \
@@ -696,12 +757,13 @@ impl UciEngine {
             setup.filled_invocation,
             self.engine.available_processors(),
             setup.threads,
+            binding,
             setup.tt_size,
             max_hashfull[0],
             total_hashfull[0] / readings.max(1),
             max_hashfull[1],
             total_hashfull[1] / readings.max(1),
-            format_like_ostream(total_ms as f64 / 1000.0),
+            crate::misc::format_double(total_ms as f64 / 1000.0),
             1000 * nodes / total_ms,
         );
         Ok(())
@@ -774,6 +836,67 @@ mod tests {
 
     fn run_script(script: &str) -> (String, i32) {
         run_bytes(script.as_bytes(), &[])
+    }
+
+    #[test]
+    fn debug_log_file_records_the_session() {
+        let path = std::env::temp_dir().join(format!("restockfish-log-{}.txt", std::process::id()));
+        let p = path.to_str().unwrap();
+        let (out, code) = run_script(&format!(
+            "setoption name Debug Log File value {p}\n\
+             isready\n\
+             bogus\n\
+             setoption name Debug Log File value \n\
+             isready\n"
+        ));
+        assert_eq!(code, 0);
+        assert!(out.ends_with(
+            "readyok\nUnknown command: 'bogus'. Type help for more information.\nreadyok\n"
+        ));
+        // The command that starts the log isn't in it; the one that stops it is.
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            log,
+            ">> isready\n\
+             << readyok\n\
+             >> bogus\n\
+             << Unknown command: 'bogus'. Type help for more information.\n\
+             >> setoption name Debug Log File value \n"
+        );
+
+        // An unwritable log ends the engine (C++ exits with this message on stderr).
+        let (_, code) =
+            run_script("setoption name Debug Log File value /nonexistent-dir/x.log\nisready\n");
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn numa_policy_reports_like_stockfish() {
+        // Observed from the C++ engine.
+        let (out, _) = run_script(
+            "setoption name NumaPolicy value 0-3:4-7\n\
+             setoption name Threads value 4\n\
+             setoption name NumaPolicy value 5-1\n\
+             setoption name NumaPolicy value none\n",
+        );
+        let n = crate::numa::system_threads();
+        let all = if n > 1 {
+            format!("0-{}", n - 1)
+        } else {
+            "0".to_string()
+        };
+        assert_eq!(
+            out,
+            format!(
+                "info string Available processors: 0-3:4-7\n\
+                 info string Using 1 thread with NUMA node thread binding: 1/4:0/4\n\
+                 info string Using 4 threads with NUMA node thread binding: 2/4:2/4\n\
+                 info string NumaPolicy: invalid value '5-1', keeping previous config.\n\
+                 info string Available processors: {all}\n\
+                 info string Using 4 threads\n"
+            )
+        );
     }
 
     #[test]

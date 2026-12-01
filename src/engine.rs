@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::nnue::network::{LoadedNetwork, Network, load_file};
 use crate::notation;
+use crate::numa::NumaConfig;
 use crate::perft::divide;
 use crate::position::{Position, PositionSetError};
 use crate::syzygy::{ProbeState, Tablebases, TbOptions};
@@ -104,6 +105,10 @@ pub struct Engine {
     /// The Syzygy tables found on `SyzygyPath`; replaced (not mutated) when it
     /// changes or on a new game.
     tablebases: Arc<Tablebases>,
+    /// The `NumaPolicy` configuration, and the node each search thread would be
+    /// bound to (empty: unbound). Reported like C++; nothing is actually bound.
+    numa: NumaConfig,
+    bound_nodes: Vec<usize>,
 }
 
 impl Drop for Engine {
@@ -153,6 +158,8 @@ impl Engine {
             tt: Arc::new(TranspositionTable::new(16)),
             control: Arc::default(),
             tablebases: Arc::new(Tablebases::empty()),
+            numa: NumaConfig::system(),
+            bound_nodes: Vec::new(),
             search_state: None,
             search_thread: None,
         };
@@ -178,23 +185,40 @@ impl Engine {
     /// threads are never bound to NUMA nodes here).
     pub fn thread_allocation_information(&self) -> String {
         let n = self.settings.threads;
-        format!("Using {n} thread{}", if n > 1 { "s" } else { "" })
+        let mut s = format!("Using {n} thread{}", if n > 1 { "s" } else { "" });
+        let binding = self.thread_binding_information();
+        if !binding.is_empty() {
+            s += &format!(" with NUMA node thread binding: {binding}");
+        }
+        s
     }
 
-    /// The processors available (C++ `numa_config_information_as_string`). The
-    /// machine is treated as a single NUMA node.
+    /// Threads per NUMA node they would be bound to, e.g. `2/4:2/4`, or empty if
+    /// unbound (C++ `thread_binding_information_as_string`).
+    pub fn thread_binding_information(&self) -> String {
+        self.numa.binding_information(&self.bound_nodes)
+    }
+
+    /// The processors available (C++ `numa_config_information_as_string`).
     pub fn numa_config_information(&self) -> String {
         format!("Available processors: {}", self.available_processors())
     }
 
-    /// The processor list of the single NUMA node (C++ `get_numa_config_as_string`).
+    /// The NUMA nodes' processors, e.g. `0-9` (C++ `get_numa_config_as_string`).
     pub fn available_processors(&self) -> String {
-        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-        if n > 1 {
-            format!("0-{}", n - 1)
-        } else {
-            "0".to_string()
-        }
+        self.numa.to_string()
+    }
+
+    /// New threads (built at the next `go`), their would-be NUMA binding, and a
+    /// cleared hash table (C++ `resize_threads`).
+    fn resize_threads(&mut self) {
+        self.wait_for_search_finished();
+        self.search_state = None;
+        let policy = self.options.get("NumaPolicy").as_str().to_string();
+        self.bound_nodes = self
+            .numa
+            .bound_nodes(&policy, self.settings.threads as usize);
+        self.set_tt_size(self.settings.hash_mb as usize);
     }
 
     /// Hash table occupation in per mille, counting entries up to `max_age` searches old.
@@ -258,8 +282,10 @@ impl Engine {
                     net.network.size_mib(),
                     Network::architecture_string()
                 ),
-                "Network replica 1: Local memory.".to_string(),
-            ]),
+            ]
+            .into_iter()
+            .chain((1..=self.numa.num_nodes()).map(|i| format!("Network replica {i}: Local memory.")))
+            .collect()),
             _ => Err(vec![
                 "ERROR: Network evaluation parameters compatible with the engine must be available.".to_string(),
                 format!("ERROR: The network file {name} was not loaded successfully."),
@@ -320,39 +346,62 @@ impl Engine {
     }
 
     /// Handles the arguments of a UCI `setoption` command. Returns a message for the
-    /// GUI, if any: `No such option: <name>`, or the `info string` C++ prints for
-    /// `Threads`.
+    /// GUI, if any: `No such option: <name>`, or an `info string` C++ prints.
     pub fn setoption(&mut self, args: &str) -> Option<String> {
+        self.setoption_reporting(args).0
+    }
+
+    /// [`Engine::setoption`], also returning the name of the option that was set (its
+    /// registered spelling), if one was. Effects outside the engine, like the
+    /// `Debug Log File`, are up to the caller.
+    pub fn setoption_reporting(&mut self, args: &str) -> (Option<String>, Option<String>) {
         match self.options.setoption(args) {
-            SetOutcome::NoSuchOption(name) => Some(format!("No such option: {name}")),
-            SetOutcome::Changed(name) => {
-                self.settings = Settings::from_options(&self.options);
-                // Other side effects (Threads, Hash, Clear Hash, SyzygyPath, NumaPolicy,
-                // Debug Log File) arrive with their subsystems.
-                match name.as_str() {
-                    "EvalFile" => {
-                        let file = self.eval_file();
-                        self.load_network(&file);
-                    }
-                    "Hash" => self.set_tt_size(self.settings.hash_mb as usize),
-                    // C++ reports the new thread allocation.
-                    "Threads" => {
-                        // New threads (built at the next `go`) and a cleared hash table.
-                        self.wait_for_search_finished();
-                        self.search_state = None;
-                        self.set_tt_size(self.settings.hash_mb as usize);
-                        return Some(format!(
-                            "info string {}",
-                            self.thread_allocation_information()
-                        ));
-                    }
-                    "Clear Hash" => return self.search_clear(),
-                    "SyzygyPath" => return self.init_tablebases(),
-                    _ => {}
-                }
+            SetOutcome::NoSuchOption(name) => (Some(format!("No such option: {name}")), None),
+            SetOutcome::Changed(name) => (self.apply_option(&name), Some(name)),
+            SetOutcome::Rejected => (None, None),
+        }
+    }
+
+    /// Applies the side effects of option `name` having been set; returns a message.
+    fn apply_option(&mut self, name: &str) -> Option<String> {
+        self.settings = Settings::from_options(&self.options);
+        // `Debug Log File` concerns the I/O, so the caller handles it.
+        match name {
+            "EvalFile" => {
+                let file = self.eval_file();
+                self.load_network(&file);
                 None
             }
-            SetOutcome::Rejected => None,
+            "Hash" => {
+                self.set_tt_size(self.settings.hash_mb as usize);
+                None
+            }
+            // C++ reports the new thread allocation.
+            "Threads" => {
+                self.resize_threads();
+                Some(format!(
+                    "info string {}",
+                    self.thread_allocation_information()
+                ))
+            }
+            "NumaPolicy" => {
+                let value = self.options.get("NumaPolicy").as_str().to_string();
+                let Some(numa) = NumaConfig::from_option(&value) else {
+                    return Some(format!(
+                        "info string NumaPolicy: invalid value '{value}', keeping previous config."
+                    ));
+                };
+                self.numa = numa;
+                self.resize_threads();
+                Some(format!(
+                    "info string {}\ninfo string {}",
+                    self.numa_config_information(),
+                    self.thread_allocation_information()
+                ))
+            }
+            "Clear Hash" => self.search_clear(),
+            "SyzygyPath" => self.init_tablebases(),
+            _ => None,
         }
     }
 
