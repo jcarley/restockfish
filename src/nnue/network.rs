@@ -52,6 +52,36 @@ pub fn load_file(path: &std::path::Path) -> Option<std::sync::Arc<LoadedNetwork>
     Some(loaded)
 }
 
+/// The default network embedded in the binary (C++ `gEmbeddedNNUEData`), set by
+/// [`register_embedded`].
+static EMBEDDED_BYTES: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+
+/// Registers the bytes of the default network embedded in the executable. The
+/// `restockfish` binary calls this at startup when built with the `embedded-net`
+/// feature; the library itself embeds nothing, so tests stay small. Only the first
+/// call has an effect.
+pub fn register_embedded(bytes: &'static [u8]) {
+    let _ = EMBEDDED_BYTES.set(bytes);
+}
+
+/// The embedded default network, parsed once (C++ `Network::load_internal`).
+/// `None` if no network was embedded or it isn't valid.
+pub fn embedded() -> Option<std::sync::Arc<LoadedNetwork>> {
+    use std::sync::{Arc, OnceLock};
+    static PARSED: OnceLock<Option<Arc<LoadedNetwork>>> = OnceLock::new();
+
+    let bytes = *EMBEDDED_BYTES.get()?;
+    PARSED
+        .get_or_init(|| {
+            let (network, description) = Network::from_bytes(bytes)?;
+            Some(Arc::new(LoadedNetwork {
+                network,
+                description,
+            }))
+        })
+        .clone()
+}
+
 /// Default network file name: `nn-` + the first 12 hex digits of its SHA-256.
 pub const EVAL_FILE_DEFAULT_NAME: &str = "nn-1a298aa575a0.nnue";
 
@@ -218,6 +248,37 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_script_embeds_the_default_network() {
+        // build.rs can't import the constant, so it repeats the name.
+        let build = include_str!("../../build.rs");
+        assert!(build.contains(&format!(
+            "const EVAL_FILE_DEFAULT_NAME: &str = \"{EVAL_FILE_DEFAULT_NAME}\";"
+        )));
+    }
+
+    #[test]
+    fn registered_embedded_network_is_parsed_once() {
+        let Some(bytes) = default_net_bytes() else {
+            return;
+        };
+        // The same network the engine would load from disk, so registering it here
+        // doesn't change other tests in this process.
+        register_embedded(Box::leak(bytes.into_boxed_slice()));
+        let a = embedded().expect("valid network");
+        let b = embedded().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        let from_disk = load_file(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(EVAL_FILE_DEFAULT_NAME),
+        )
+        .unwrap();
+        assert_eq!(a.description, from_disk.description);
+        assert_eq!(
+            a.network.to_bytes(&a.description),
+            from_disk.network.to_bytes(&from_disk.description)
+        );
+    }
 
     /// The real network, if it's present in the repo root (it's gitignored).
     fn default_net_bytes() -> Option<Vec<u8>> {

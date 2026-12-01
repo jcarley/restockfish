@@ -7,6 +7,13 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 
+[features]
+default = ["embedded-net"]
+# Embed the default NNUE network (nn-1a298aa575a0.nnue from the crate root) in the
+# `restockfish` binary, like C++'s incbin. Without it (or without the file), the
+# binary loads the network from disk at run time.
+embedded-net = []
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

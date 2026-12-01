@@ -200,8 +200,9 @@ impl Engine {
         }
     }
 
-    /// Loads network `name` unless it's already the loaded one, looking in the current
-    /// directory and then the binary's directory (C++ `Network::load`). On failure the
+    /// Loads network `name` unless it's already the loaded one: the default network
+    /// from the binary if embedded, otherwise from the current directory and then the
+    /// binary's directory (C++ `Network::load`). On failure the
     /// previously loaded network, if any, stays loaded.
     fn load_network(&mut self, name: &str) {
         if self
@@ -214,9 +215,16 @@ impl Engine {
         let binary_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let candidates =
+        let mut candidates =
             std::iter::once(PathBuf::from(name)).chain(binary_dir.map(|d| d.join(name)));
-        if let Some(net) = candidates.into_iter().find_map(|path| load_file(&path)) {
+        // Like C++, the default network comes from the binary if it was embedded, and
+        // only otherwise from disk.
+        let embedded = if name == EVAL_FILE_DEFAULT_NAME {
+            crate::nnue::network::embedded()
+        } else {
+            None
+        };
+        if let Some(net) = embedded.or_else(|| candidates.find_map(|path| load_file(&path))) {
             self.wait_for_search_finished();
             self.network = Some((net, name.to_string()));
             // C++ `load_network` clears the threads (caches hold network weights).

@@ -4,7 +4,8 @@
 # Linux and Windows builds use cargo-zigbuild (zig as the cross linker).
 # Run `make setup` once to install the required rustup targets and tools.
 #
-# Artifacts are written to $(DIST)/.
+# Artifacts are written to $(DIST)/. Every binary embeds the default NNUE network,
+# which `make net` downloads (all build targets do so first if it is missing).
 
 BIN     := restockfish
 DIST    := dist
@@ -18,12 +19,16 @@ WINDOWS_X86 := x86_64-pc-windows-gnu
 
 TARGETS := $(MAC_ARM) $(MAC_X86) $(LINUX_X86) $(LINUX_ARM) $(WINDOWS_X86)
 
+# Default NNUE network: its name is `nn-` + the first 12 hex digits of its SHA-256.
+NET     := nn-1a298aa575a0.nnue
+NET_URL := https://tests.stockfishchess.org/api/nn/$(NET)
+
 CARGO     ?= cargo
 ZIGBUILD  ?= $(CARGO) zigbuild
 
 out = target/$(1)/$(PROFILE)/$(BIN)$(2)
 
-.PHONY: all build macos linux windows setup clean help \
+.PHONY: all build macos linux windows net setup clean help \
         $(MAC_ARM) $(MAC_X86) $(LINUX_X86) $(LINUX_ARM) $(WINDOWS_X86)
 
 all: macos linux windows ## Build CLI binaries for macOS, Linux and Windows
@@ -31,7 +36,7 @@ all: macos linux windows ## Build CLI binaries for macOS, Linux and Windows
 help: ## List targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
 
-build: ## Native build for the host platform
+build: | $(NET) ## Native build for the host platform
 	$(CARGO) build --profile $(PROFILE)
 
 $(DIST):
@@ -45,7 +50,7 @@ macos: $(MAC_ARM) $(MAC_X86) | $(DIST) ## Universal macOS binary
 	cp $(call out,$(MAC_ARM)) $(DIST)/$(BIN)-macos-arm64
 	cp $(call out,$(MAC_X86)) $(DIST)/$(BIN)-macos-x86_64
 
-$(MAC_ARM) $(MAC_X86):
+$(MAC_ARM) $(MAC_X86): | $(NET)
 	$(CARGO) build --profile $(PROFILE) --target $@
 
 # ---- Linux (static musl binaries) ------------------------------------------
@@ -54,7 +59,7 @@ linux: $(LINUX_X86) $(LINUX_ARM) | $(DIST) ## Static Linux binaries (x86_64, arm
 	cp $(call out,$(LINUX_X86)) $(DIST)/$(BIN)-linux-x86_64
 	cp $(call out,$(LINUX_ARM)) $(DIST)/$(BIN)-linux-arm64
 
-$(LINUX_X86) $(LINUX_ARM):
+$(LINUX_X86) $(LINUX_ARM): | $(NET)
 	$(ZIGBUILD) --profile $(PROFILE) --target $@
 
 # ---- Windows ---------------------------------------------------------------
@@ -62,10 +67,23 @@ $(LINUX_X86) $(LINUX_ARM):
 windows: $(WINDOWS_X86) | $(DIST) ## Windows x86_64 .exe
 	cp $(call out,$(WINDOWS_X86),.exe) $(DIST)/$(BIN)-windows-x86_64.exe
 
-$(WINDOWS_X86):
+$(WINDOWS_X86): | $(NET)
 	$(ZIGBUILD) --profile $(PROFILE) --target $@
 
 # ---- Tooling ---------------------------------------------------------------
+
+net: | $(NET) ## Download the default NNUE network (embedded in every binary)
+
+# Downloaded under a temporary name, then checked against the SHA-256 prefix in its
+# name. The fresh file also makes cargo re-run build.rs, which embeds it.
+$(NET):
+	curl -fL --retry 3 -o $(NET).part $(NET_URL)
+	@hash=$$(shasum -a 256 $(NET).part | cut -c1-12); \
+	if [ "nn-$$hash.nnue" != "$(NET)" ]; then \
+		echo "error: downloaded network has SHA-256 prefix $$hash, expected $(NET)"; \
+		rm -f $(NET).part; exit 1; \
+	fi
+	mv $(NET).part $(NET)
 
 setup: ## Install rustup targets, zig and cargo-zigbuild
 	rustup target add $(TARGETS)
