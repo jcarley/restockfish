@@ -17,6 +17,7 @@ pub mod notation;
 pub mod perft;
 pub mod position;
 pub mod score;
+pub mod search;
 pub mod types;
 pub mod uci;
 pub mod ucioption;

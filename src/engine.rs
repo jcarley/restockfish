@@ -7,8 +7,11 @@
 //! transposition table, NNUE and tablebases aren't ported yet; their options are
 //! registered with Stockfish's names, defaults and ranges but only store a value.
 
+use std::thread::JoinHandle;
+
 use crate::evaluate;
 use crate::movegen::{GenType, MoveList};
+use crate::search::{self, SearchControl, SearchJob, SearchListener};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,7 +19,7 @@ use crate::nnue::network::{LoadedNetwork, Network, load_file};
 use crate::notation;
 use crate::perft::divide;
 use crate::position::{Position, PositionSetError};
-use crate::types::{Color, Depth, MAX_MOVES, Move};
+use crate::types::{Depth, MAX_MOVES, Move};
 use crate::ucioption::{OptionsMap, SetOutcome, UciOption};
 
 /// Maximum `Hash` size in MiB (64-bit builds).
@@ -34,27 +37,43 @@ pub fn max_threads() -> i32 {
     1024.max(4 * hw as i32)
 }
 
-/// Search limits from a UCI `go` command (C++ `Search::LimitsType`). Times are in
-/// milliseconds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Limits {
-    /// Restrict the search to these moves (UCI strings, lowercased).
-    pub searchmoves: Vec<String>,
-    pub time: [i64; Color::NB],
-    pub inc: [i64; Color::NB],
-    pub movestogo: i32,
-    pub depth: i32,
-    pub nodes: u64,
-    pub movetime: i64,
-    pub mate: i32,
-    pub perft: i32,
-    pub infinite: bool,
-    pub ponder_mode: bool,
+pub use crate::search::Limits;
+
+/// Stack size for search threads; the search recurses up to `MAX_PLY` deep.
+const SEARCH_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+/// Typed snapshot of the UCI options the search reads, refreshed whenever an option
+/// changes (instead of looking options up by name in hot code).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub threads: i32,
+    pub hash_mb: i32,
+    pub ponder: bool,
+    pub multi_pv: i32,
+    pub skill_level: i32,
+    pub move_overhead: i32,
+    pub nodestime: i32,
+    pub chess960: bool,
+    pub limit_strength: bool,
+    pub elo: i32,
+    pub show_wdl: bool,
 }
 
-impl Limits {
-    pub fn use_time_management(&self) -> bool {
-        self.time[Color::WHITE.index()] != 0 || self.time[Color::BLACK.index()] != 0
+impl Settings {
+    pub fn from_options(o: &OptionsMap) -> Settings {
+        Settings {
+            threads: o.get("Threads").as_int(),
+            hash_mb: o.get("Hash").as_int(),
+            ponder: o.get("Ponder").as_bool(),
+            multi_pv: o.get("MultiPV").as_int(),
+            skill_level: o.get("Skill Level").as_int(),
+            move_overhead: o.get("Move Overhead").as_int(),
+            nodestime: o.get("nodestime").as_int(),
+            chess960: o.get("UCI_Chess960").as_bool(),
+            limit_strength: o.get("UCI_LimitStrength").as_bool(),
+            elo: o.get("UCI_Elo").as_int(),
+            show_wdl: o.get("UCI_ShowWDL").as_bool(),
+        }
     }
 }
 
@@ -63,6 +82,17 @@ pub struct Engine {
     options: OptionsMap,
     /// The loaded NNUE network and the `EvalFile` value it was loaded for.
     network: Option<(Arc<LoadedNetwork>, String)>,
+    settings: Settings,
+    control: Arc<SearchControl>,
+    /// The running (or finished but not yet joined) search, if any.
+    search_thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Engine {
+    /// Like C++ `~Engine`, waits for a running search (after `quit` stopped it).
+    fn drop(&mut self) {
+        self.wait_for_search_finished();
+    }
 }
 
 impl Default for Engine {
@@ -99,8 +129,11 @@ impl Engine {
 
         let mut engine = Engine {
             pos: Position::startpos(),
+            settings: Settings::from_options(&options),
             options,
             network: None,
+            control: Arc::default(),
+            search_thread: None,
         };
         // C++ loads the default (embedded) network at startup; here it's read from the
         // current or binary directory if present. Loading is shared process-wide.
@@ -207,7 +240,11 @@ impl Engine {
     /// The `UCI_Chess960` setting, applied when a position is set up. Moves are always
     /// formatted with the flag of the position that produced them.
     pub fn chess960(&self) -> bool {
-        self.options.get("UCI_Chess960").as_bool()
+        self.settings.chess960
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     /// Handles the arguments of a UCI `setoption` command. Returns a message for the
@@ -216,6 +253,7 @@ impl Engine {
         match self.options.setoption(args) {
             SetOutcome::NoSuchOption(name) => Some(format!("No such option: {name}")),
             SetOutcome::Changed(name) => {
+                self.settings = Settings::from_options(&self.options);
                 // Other side effects (Threads, Hash, Clear Hash, SyzygyPath, NumaPolicy,
                 // Debug Log File) arrive with their subsystems.
                 if name == "EvalFile" {
@@ -264,23 +302,70 @@ impl Engine {
             .collect())
     }
 
-    /// Placeholder until search is ported: the first legal move, or `Move::NONE` if
-    /// there is none (checkmate or stalemate).
-    pub fn go(&mut self, _limits: &Limits) -> Move {
-        MoveList::new(&self.pos, GenType::Legal)
-            .first()
-            .copied()
-            .unwrap_or(Move::NONE)
+    /// Starts searching the current position in the background (C++ `Engine::go` /
+    /// `ThreadPool::start_thinking`) and returns immediately. Output goes to
+    /// `listener`. A previous search is waited for first. Call
+    /// [`Engine::verify_network`] beforehand.
+    pub fn go(&mut self, limits: Limits, listener: Arc<dyn SearchListener>) {
+        debug_assert_eq!(limits.perft, 0);
+        self.wait_for_search_finished();
+        self.control.start(limits.ponder_mode);
+
+        // `searchmoves` restricts the root moves; if none are usable, all legal moves.
+        let mut root_moves: Vec<Move> = limits
+            .searchmoves
+            .iter()
+            .map(|uci_move| notation::to_move(&self.pos, uci_move))
+            .filter(|&m| m != Move::NONE)
+            .collect();
+        if root_moves.is_empty() {
+            root_moves = MoveList::new(&self.pos, GenType::Legal).to_vec();
+        }
+
+        let job = SearchJob {
+            pos: self.pos.clone(),
+            limits,
+            root_moves,
+            control: Arc::clone(&self.control),
+            listener,
+        };
+        let handle = std::thread::Builder::new()
+            .name("search".into())
+            .stack_size(SEARCH_STACK_SIZE)
+            .spawn(move || search::start_searching(job))
+            .expect("failed to spawn the search thread");
+        self.search_thread = Some(handle);
     }
 
-    /// `ucinewgame` / `Clear Hash`: clears search state (nothing to clear yet).
-    pub fn search_clear(&mut self) {}
+    /// Asks a running search to stop; it then reports its best move.
+    pub fn stop(&self) {
+        self.control.stop();
+    }
+
+    /// `ponderhit`: the opponent played the expected move; stop pondering.
+    pub fn ponderhit(&self) {
+        self.control.ponderhit();
+    }
+
+    /// Blocks until the current search, if any, has finished.
+    pub fn wait_for_search_finished(&mut self) {
+        if let Some(handle) = self.search_thread.take() {
+            handle.join().expect("search thread panicked");
+        }
+    }
+
+    /// `ucinewgame` / `Clear Hash`: clears search state (nothing to clear yet besides
+    /// waiting for the search, as C++ does).
+    pub fn search_clear(&mut self) {
+        self.wait_for_search_finished();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::position::START_FEN;
+    use std::sync::Mutex;
 
     #[test]
     fn registers_stockfish_options_in_order() {
@@ -369,14 +454,28 @@ mod tests {
 
     #[test]
     fn go_placeholder_and_unknown_options() {
+        struct Capture(Mutex<Vec<(String, String)>>);
+        impl SearchListener for Capture {
+            fn on_bestmove(&self, best: &str, ponder: &str) {
+                self.0.lock().unwrap().push((best.into(), ponder.into()));
+            }
+        }
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+
         let mut e = Engine::new();
-        assert_eq!(
-            notation::format_move(e.go(&Limits::default()), false),
-            "a2a3"
-        );
+        e.go(Limits::default(), capture.clone());
+        e.wait_for_search_finished();
         e.set_position("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", &[])
             .unwrap();
-        assert_eq!(e.go(&Limits::default()), Move::NONE, "checkmated");
+        e.go(Limits::default(), capture.clone());
+        e.wait_for_search_finished();
+        assert_eq!(
+            *capture.0.lock().unwrap(),
+            [
+                ("a2a3".to_string(), String::new()),
+                ("(none)".to_string(), String::new())
+            ]
+        );
         assert_eq!(
             e.setoption("name Bogus value 1"),
             Some("No such option: Bogus".into())

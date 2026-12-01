@@ -4,15 +4,16 @@
 
 //! The UCI protocol front end. Port of Stockfish `uci.h` / `uci.cpp`.
 //!
-//! Not ported yet: search output (`info ... score`, WDL), `bench`/`speedtest`, `eval`
-//! and `export_net` — they need the search and NNUE. Until search exists, `go` replies
-//! with the first legal move.
+//! Not ported yet: search output (`info ... score`, WDL) and `bench`/`speedtest`.
+//! Until the search is ported, `go` replies with the first legal move, but already
+//! runs on a background thread, so `stop`, `ponderhit` and `isready` work during it.
 
 use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
 
 use crate::engine::{Engine, Limits};
-use crate::notation::format_move;
 use crate::position::START_FEN;
+use crate::search::SearchListener;
 use crate::types::Color;
 
 /// Engine name and version as reported by `uci` (C++ `engine_version_info`).
@@ -111,14 +112,70 @@ pub enum Flow {
     Exit(i32),
 }
 
-/// The UCI command interpreter (C++ `UCIEngine`), writing responses to `out`.
-pub struct UciEngine<W: Write> {
-    engine: Engine,
-    out: W,
+/// Thread-safe, cloneable output: each call writes and flushes one whole line under a
+/// lock, so lines from the UCI thread and the search thread never interleave (C++
+/// `sync_cout`).
+#[derive(Clone)]
+pub struct Output(Arc<Mutex<Box<dyn Write + Send>>>);
+
+impl Output {
+    pub fn new(writer: impl Write + Send + 'static) -> Output {
+        Output(Arc::new(Mutex::new(Box::new(writer))))
+    }
+
+    pub fn stdout() -> Output {
+        Output::new(std::io::stdout())
+    }
+
+    /// In-memory output for tests, with a handle to read what was written.
+    pub fn buffer() -> (Output, Arc<Mutex<Vec<u8>>>) {
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let data = Arc::new(Mutex::new(Vec::new()));
+        (Output::new(Shared(Arc::clone(&data))), data)
+    }
+
+    /// Writes `s` and a newline, then flushes. A closed stdout (e.g. the GUI went away)
+    /// isn't worth crashing over, so errors are ignored.
+    pub fn line(&self, s: &str) {
+        let mut w = self.0.lock().unwrap();
+        let _ = writeln!(w, "{s}");
+        let _ = w.flush();
+    }
 }
 
-impl<W: Write> UciEngine<W> {
-    pub fn new(out: W) -> UciEngine<W> {
+/// Prints search output in UCI format (C++ `UCIEngine::on_*` callbacks).
+struct UciListener {
+    out: Output,
+}
+
+impl SearchListener for UciListener {
+    fn on_bestmove(&self, bestmove: &str, ponder: &str) {
+        if ponder.is_empty() {
+            self.out.line(&format!("bestmove {bestmove}"));
+        } else {
+            self.out
+                .line(&format!("bestmove {bestmove} ponder {ponder}"));
+        }
+    }
+}
+
+/// The UCI command interpreter (C++ `UCIEngine`), writing responses to `out`.
+pub struct UciEngine {
+    engine: Engine,
+    out: Output,
+}
+
+impl UciEngine {
+    pub fn new(out: Output) -> UciEngine {
         UciEngine {
             engine: Engine::new(),
             out,
@@ -131,15 +188,17 @@ impl<W: Write> UciEngine<W> {
     pub fn run(&mut self, args: &[String], mut input: impl BufRead) -> i32 {
         // C++ main() prints this before anything else.
         self.line(&format!("{ENGINE_VERSION} by {ENGINE_AUTHOR}"));
-        let _ = self.out.flush();
 
         if !args.is_empty() {
-            // Like C++, each argument is followed by a space.
+            // Like C++, each argument is followed by a space. A search started this
+            // way runs to completion (the engine waits for it when dropped).
             let cmd: String = args.iter().map(|a| format!("{a} ")).collect();
-            return match self.execute(&cmd) {
+            let code = match self.execute(&cmd) {
                 Flow::Exit(code) => code,
                 Flow::Continue | Flow::Quit => 0,
             };
+            self.engine.wait_for_search_finished();
+            return code;
         }
 
         let mut buf = Vec::new();
@@ -158,7 +217,10 @@ impl<W: Write> UciEngine<W> {
             };
             match self.execute(&cmd) {
                 Flow::Continue => {}
-                Flow::Quit => return 0,
+                Flow::Quit => {
+                    self.engine.wait_for_search_finished();
+                    return 0;
+                }
                 Flow::Exit(code) => return code,
             }
         }
@@ -173,11 +235,18 @@ impl<W: Write> UciEngine<W> {
 
         let result = match token {
             "quit" => {
-                let _ = self.out.flush();
+                self.engine.stop();
                 return Flow::Quit;
             }
-            // Nothing to stop or switch from pondering until search exists.
-            "stop" | "ponderhit" => Ok(()),
+            "stop" => {
+                self.engine.stop();
+                Ok(())
+            }
+            // The GUI played the expected move: keep searching, but no longer as a ponder search.
+            "ponderhit" => {
+                self.engine.ponderhit();
+                Ok(())
+            }
             "uci" => {
                 let options = self.engine.options().to_string();
                 self.line(&format!(
@@ -187,6 +256,7 @@ impl<W: Write> UciEngine<W> {
                 Ok(())
             }
             "setoption" => {
+                self.engine.wait_for_search_finished();
                 if let Some(msg) = self.engine.setoption(rest) {
                     self.line(&msg);
                 }
@@ -252,7 +322,10 @@ impl<W: Write> UciEngine<W> {
             }
             Err(Failure::Terminate) => Flow::Exit(1),
         };
-        let _ = self.out.flush();
+        if flow != Flow::Continue {
+            // Exiting: a running search must not outlive the process's last words.
+            self.engine.stop();
+        }
         flow
     }
 
@@ -288,9 +361,10 @@ impl<W: Write> UciEngine<W> {
         }
 
         self.info_string("search is not implemented yet; playing the first legal move");
-        let m = self.engine.go(&limits);
-        let chess960 = self.engine.position().is_chess960();
-        self.line(&format!("bestmove {}", format_move(m, chess960)));
+        let listener = Arc::new(UciListener {
+            out: self.out.clone(),
+        });
+        self.engine.go(limits, listener);
         Ok(())
     }
 
@@ -321,9 +395,8 @@ impl<W: Write> UciEngine<W> {
         }
     }
 
-    fn line(&mut self, s: &str) {
-        // A closed stdout (e.g. the GUI went away) isn't worth crashing over.
-        let _ = writeln!(self.out, "{s}");
+    fn line(&self, s: &str) {
+        self.out.line(s);
     }
 }
 
@@ -335,10 +408,12 @@ mod tests {
 
     /// Output after the startup banner (which is checked), and the exit code.
     fn run_bytes(script: &[u8], args: &[&str]) -> (String, i32) {
-        let mut uci = UciEngine::new(Vec::new());
+        let (output, buffer) = Output::buffer();
+        let mut uci = UciEngine::new(output);
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let code = uci.run(&args, script);
-        let out = String::from_utf8(uci.out).unwrap();
+        drop(uci);
+        let out = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
         let rest = out
             .strip_prefix(BANNER)
             .expect("output starts with the banner");
@@ -566,5 +641,111 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Drives a UCI engine command by command, for timing-sensitive tests.
+    struct Session {
+        uci: UciEngine,
+        buffer: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Session {
+        fn new() -> Session {
+            let (output, buffer) = Output::buffer();
+            Session {
+                uci: UciEngine::new(output),
+                buffer,
+            }
+        }
+
+        fn send(&mut self, cmd: &str) -> Flow {
+            self.uci.execute(cmd)
+        }
+
+        fn output(&self) -> String {
+            String::from_utf8(self.buffer.lock().unwrap().clone()).unwrap()
+        }
+
+        fn bestmove_count(&self) -> usize {
+            self.output().matches("bestmove ").count()
+        }
+
+        /// Gives a background search time to (wrongly) report early.
+        fn settle() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn infinite_search_waits_for_stop_while_isready_answers() {
+        if default_net().is_none() {
+            return;
+        }
+        let mut s = Session::new();
+        s.send("go infinite");
+        s.send("isready");
+        Session::settle();
+        assert!(
+            s.output().contains("readyok\n"),
+            "isready must not wait for the search"
+        );
+        assert_eq!(
+            s.bestmove_count(),
+            0,
+            "no bestmove before stop in an infinite search"
+        );
+
+        s.send("stop");
+        s.uci.engine.wait_for_search_finished();
+        assert!(s.output().ends_with("bestmove a2a3\n"));
+        assert_eq!(s.bestmove_count(), 1);
+    }
+
+    #[test]
+    fn ponder_search_waits_for_ponderhit() {
+        if default_net().is_none() {
+            return;
+        }
+        let mut s = Session::new();
+        s.send("go ponder wtime 1000 btime 1000");
+        Session::settle();
+        assert_eq!(s.bestmove_count(), 0, "no bestmove while pondering");
+
+        s.send("ponderhit");
+        s.uci.engine.wait_for_search_finished();
+        assert_eq!(s.bestmove_count(), 1);
+    }
+
+    #[test]
+    fn quit_and_eof_stop_a_running_search() {
+        if default_net().is_none() {
+            return;
+        }
+        // EOF acts as quit: the infinite search is stopped and reports exactly once.
+        let (out, code) = run_script("go infinite\n");
+        assert_eq!(code, 0);
+        assert_eq!(out.matches("bestmove ").count(), 1);
+
+        let mut s = Session::new();
+        s.send("go infinite");
+        assert_eq!(s.send("quit"), Flow::Quit);
+        s.uci.engine.wait_for_search_finished();
+        assert_eq!(s.bestmove_count(), 1);
+    }
+
+    #[test]
+    fn new_go_and_setoption_wait_for_the_previous_search() {
+        if default_net().is_none() {
+            return;
+        }
+        let mut s = Session::new();
+        // Two searches in a row: each reports once, in order.
+        s.send("go depth 1");
+        s.send("position startpos moves e2e4");
+        s.send("go depth 1");
+        s.send("setoption name MultiPV value 2"); // waits for the search
+        assert_eq!(s.bestmove_count(), 2);
+        assert!(s.output().ends_with("bestmove a7a6\n"), "{}", s.output());
+        assert_eq!(s.uci.engine.settings().multi_pv, 2);
     }
 }

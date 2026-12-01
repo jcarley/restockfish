@@ -7,11 +7,11 @@
 
 use std::process::ExitCode;
 
-use restockfish::uci::UciEngine;
+use restockfish::uci::{Output, UciEngine};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut uci = UciEngine::new(std::io::stdout().lock());
+    let mut uci = UciEngine::new(Output::stdout());
     let code = uci.run(&args, std::io::stdin().lock());
     ExitCode::from(code as u8)
 }
