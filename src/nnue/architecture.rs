@@ -8,7 +8,7 @@
 
 use super::common::{HIDDEN_ONE_VAL, OUTPUT_SCALE, Reader, WEIGHT_SCALE_BITS, Writer};
 use super::feature_transformer::HALF_DIMENSIONS;
-use super::layers::{AffineTransform, ClippedRelu, clipped_relu, sqr_clipped_relu};
+use super::layers::{AffineTransform, ClippedRelu, NonZeroChunks, clipped_relu, sqr_clipped_relu};
 
 /// Hidden layer sizes (C++ `L2`, `L3`).
 pub const FC_0_OUTPUTS: usize = 32;
@@ -63,7 +63,8 @@ impl NetworkArchitecture {
 
     /// Runs the layer stack on the transformed features. Returns the positional
     /// output scaled so that 1.0 is `600 * OUTPUT_SCALE`.
-    pub fn propagate(&self, transformed: &[u8; HALF_DIMENSIONS]) -> i32 {
+    /// `nnz` lists the nonzero 4-byte chunks of `transformed`.
+    pub fn propagate(&self, transformed: &[u8; HALF_DIMENSIONS], nnz: &NonZeroChunks) -> i32 {
         const C0: usize = FC_0_OUTPUTS;
         const C1: usize = FC_1_OUTPUTS;
         let mut fc_0_out = [0i32; C0];
@@ -72,7 +73,7 @@ impl NetworkArchitecture {
         // [sqr(fc_0), clip(fc_0), sqr(fc_1), clip(fc_1)]
         let mut concat = [0u8; C0 * 2 + C1 * 2];
 
-        self.fc_0.propagate(transformed, &mut fc_0_out);
+        self.fc_0.propagate_sparse(transformed, nnz, &mut fc_0_out);
         sqr_clipped_relu(&fc_0_out, &mut concat[..C0], WEIGHT_SCALE_BITS + 1);
         clipped_relu(&fc_0_out, &mut concat[C0..C0 * 2], WEIGHT_SCALE_BITS + 1);
         self.fc_1.propagate(&concat[..C0 * 2], &mut fc_1_out);

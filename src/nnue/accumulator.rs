@@ -342,9 +342,9 @@ fn apply_combined(
     thr_added: &[u16],
     thr_removed: &[u16],
 ) {
-    to_acc.copy_from_slice(from_acc);
-    to_psqt.copy_from_slice(from_psqt);
-    ft.apply_changes(
+    ft.apply_changes_from(
+        from_acc,
+        from_psqt,
         to_acc,
         to_psqt,
         &FeatureChanges {
@@ -661,9 +661,9 @@ fn update_accumulator_refresh_cache(
         &mut state.acc.accumulation[p],
         &mut state.acc.psqt_accumulation[p],
     );
-    to_acc.copy_from_slice(&entry.accumulation);
-    to_psqt.copy_from_slice(&entry.psqt_accumulation);
-    ft.apply_changes(
+    ft.apply_changes_from(
+        &entry.accumulation,
+        &entry.psqt_accumulation,
         to_acc,
         to_psqt,
         &FeatureChanges {

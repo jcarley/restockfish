@@ -16,6 +16,7 @@ use super::common::{OUTPUT_SCALE, Reader, VERSION, Writer};
 use super::feature_transformer::{
     Accumulator, FeatureTransformer, HALF_DIMENSIONS, INPUT_DIMENSIONS,
 };
+use super::layers::NonZeroChunks;
 use crate::position::Position;
 use crate::types::{Color, PieceType, Value};
 
@@ -188,10 +189,15 @@ impl Network {
         bucket: usize,
     ) -> (Value, Value) {
         let mut transformed = [0u8; HALF_DIMENSIONS];
-        let psqt =
-            self.feature_transformer
-                .transform(acc, pos.side_to_move(), &mut transformed, bucket);
-        let positional = self.stacks[bucket].propagate(&transformed);
+        let mut nnz = NonZeroChunks::new();
+        let psqt = self.feature_transformer.transform(
+            acc,
+            pos.side_to_move(),
+            &mut transformed,
+            bucket,
+            &mut nnz,
+        );
+        let positional = self.stacks[bucket].propagate(&transformed, &nnz);
         (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE)
     }
 

@@ -11,3 +11,4 @@ pub mod feature_transformer;
 pub mod features;
 pub mod layers;
 pub mod network;
+pub mod simd;

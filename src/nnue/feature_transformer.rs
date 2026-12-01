@@ -6,8 +6,11 @@
 //! the 1024-wide accumulator per perspective. Port of Stockfish
 //! `nnue/nnue_feature_transformer.h` (parameters; the transform comes with evaluation).
 
-use super::common::{FT_MAX_VAL, Reader, Writer};
+use super::common::{Reader, Writer};
 use super::features::{full_threats, half_ka_v2_hm, pp_3wide};
+use super::layers::NonZeroChunks;
+#[cfg(target_arch = "aarch64")]
+use super::simd;
 use crate::misc::ValueList;
 use crate::position::Position;
 use crate::types::Color;
@@ -63,6 +66,44 @@ pub struct FeatureTransformer {
     pub threat_and_pp_weights: Box<[i8]>,
     /// Threat then pawn-pair PSQT weights, `[feature][PSQT_BUCKETS]`.
     pub threat_and_pp_psqt_weights: Box<[i32]>,
+}
+
+/// One perspective's half of [`FeatureTransformer::transform`], appending the
+/// nonzero output chunks (numbered from `base_chunk`) to `nnz`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn transform_half(
+    a: &[i16; HALF_DIMENSIONS],
+    out: &mut [u8; HALF_DIMENSIONS / 2],
+    base_chunk: u16,
+    nnz: &mut NonZeroChunks,
+) {
+    // SAFETY: NEON is always available on AArch64.
+    unsafe { simd::aarch64::transform_half(a, out, base_chunk, nnz) }
+}
+
+/// One perspective's half of [`FeatureTransformer::transform`], appending the
+/// nonzero output chunks (numbered from `base_chunk`) to `nnz`.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn transform_half(
+    a: &[i16; HALF_DIMENSIONS],
+    out: &mut [u8; HALF_DIMENSIONS / 2],
+    base_chunk: u16,
+    nnz: &mut NonZeroChunks,
+) {
+    use super::common::FT_MAX_VAL;
+    const HALF: usize = HALF_DIMENSIONS / 2;
+    for j in 0..HALF {
+        let s0 = i32::from(a[j]).clamp(0, FT_MAX_VAL);
+        let s1 = i32::from(a[j + HALF]).clamp(0, FT_MAX_VAL);
+        out[j] = ((s0 * s1) as u32 / 512) as u8;
+    }
+    for (c, chunk) in out.as_chunks::<4>().0.iter().enumerate() {
+        if u32::from_ne_bytes(*chunk) != 0 {
+            nnz.push(base_chunk + c as u16);
+        }
+    }
 }
 
 impl FeatureTransformer {
@@ -126,66 +167,95 @@ impl FeatureTransformer {
         psqt: &mut [i32; PSQT_BUCKETS],
         changes: &FeatureChanges,
     ) {
-        let FeatureChanges {
-            psq_removed,
-            psq_added,
-            threat_removed,
-            threat_added,
-        } = *changes;
-
         for (t, chunk) in acc.as_chunks_mut::<TILE>().0.iter_mut().enumerate() {
-            let base = t * TILE;
-            let mut tile = *chunk;
-            for &i in psq_removed {
-                let w = self.psq_tile(i, base);
-                for k in 0..TILE {
-                    tile[k] = tile[k].wrapping_sub(w[k]);
-                }
-            }
-            for &i in psq_added {
-                let w = self.psq_tile(i, base);
-                for k in 0..TILE {
-                    tile[k] = tile[k].wrapping_add(w[k]);
-                }
-            }
-            for &i in threat_removed {
-                let w = self.threat_tile(i, base);
-                for k in 0..TILE {
-                    tile[k] = tile[k].wrapping_sub(i16::from(w[k]));
-                }
-            }
-            for &i in threat_added {
-                let w = self.threat_tile(i, base);
-                for k in 0..TILE {
-                    tile[k] = tile[k].wrapping_add(i16::from(w[k]));
-                }
-            }
-            *chunk = tile;
+            *chunk = self.update_tile(*chunk, t * TILE, changes);
         }
+        self.update_psqt(psqt, changes);
+    }
 
-        for &i in psq_removed {
-            let p = self.psqt_row(&self.psqt_weights, i);
-            psqt.iter_mut()
-                .zip(p)
-                .for_each(|(a, &w)| *a = a.wrapping_sub(w));
+    /// [`FeatureTransformer::apply_changes`] starting from `from_acc`/`from_psqt`
+    /// instead of `acc`/`psqt`: each tile is read from the source and written,
+    /// updated, to the destination, saving a separate copy pass.
+    pub fn apply_changes_from(
+        &self,
+        from_acc: &[i16; HALF_DIMENSIONS],
+        from_psqt: &[i32; PSQT_BUCKETS],
+        acc: &mut [i16; HALF_DIMENSIONS],
+        psqt: &mut [i32; PSQT_BUCKETS],
+        changes: &FeatureChanges,
+    ) {
+        let sources = from_acc.as_chunks::<TILE>().0;
+        for (t, (dst, src)) in acc
+            .as_chunks_mut::<TILE>()
+            .0
+            .iter_mut()
+            .zip(sources)
+            .enumerate()
+        {
+            *dst = self.update_tile(*src, t * TILE, changes);
         }
-        for &i in psq_added {
-            let p = self.psqt_row(&self.psqt_weights, i);
-            psqt.iter_mut()
-                .zip(p)
-                .for_each(|(a, &w)| *a = a.wrapping_add(w));
+        *psqt = *from_psqt;
+        self.update_psqt(psqt, changes);
+    }
+
+    /// One tile (lanes `base..base + TILE`) with all the changes applied.
+    #[inline(always)]
+    fn update_tile(
+        &self,
+        mut tile: [i16; TILE],
+        base: usize,
+        changes: &FeatureChanges,
+    ) -> [i16; TILE] {
+        for &i in changes.psq_removed {
+            let w = self.psq_tile(i, base);
+            for k in 0..TILE {
+                tile[k] = tile[k].wrapping_sub(w[k]);
+            }
         }
-        for &i in threat_removed {
-            let p = self.psqt_row(&self.threat_and_pp_psqt_weights, i);
-            psqt.iter_mut()
-                .zip(p)
-                .for_each(|(a, &w)| *a = a.wrapping_sub(w));
+        for &i in changes.psq_added {
+            let w = self.psq_tile(i, base);
+            for k in 0..TILE {
+                tile[k] = tile[k].wrapping_add(w[k]);
+            }
         }
-        for &i in threat_added {
-            let p = self.psqt_row(&self.threat_and_pp_psqt_weights, i);
-            psqt.iter_mut()
-                .zip(p)
-                .for_each(|(a, &w)| *a = a.wrapping_add(w));
+        for &i in changes.threat_removed {
+            let w = self.threat_tile(i, base);
+            for k in 0..TILE {
+                tile[k] = tile[k].wrapping_sub(i16::from(w[k]));
+            }
+        }
+        for &i in changes.threat_added {
+            let w = self.threat_tile(i, base);
+            for k in 0..TILE {
+                tile[k] = tile[k].wrapping_add(i16::from(w[k]));
+            }
+        }
+        tile
+    }
+
+    /// The PSQT part of the changes.
+    fn update_psqt(&self, psqt: &mut [i32; PSQT_BUCKETS], changes: &FeatureChanges) {
+        let rows = [
+            (changes.psq_removed, &self.psqt_weights, false),
+            (changes.psq_added, &self.psqt_weights, true),
+            (
+                changes.threat_removed,
+                &self.threat_and_pp_psqt_weights,
+                false,
+            ),
+            (changes.threat_added, &self.threat_and_pp_psqt_weights, true),
+        ];
+        for (features, table, add) in rows {
+            for &i in features {
+                let p = self.psqt_row(table, i);
+                for (a, &w) in psqt.iter_mut().zip(p) {
+                    *a = if add {
+                        a.wrapping_add(w)
+                    } else {
+                        a.wrapping_sub(w)
+                    };
+                }
+            }
         }
     }
 
@@ -289,13 +359,15 @@ impl FeatureTransformer {
 
     /// Converts the accumulator into the u8 input of the layer stack, side to move
     /// first: per perspective, `clamp(a, 0, 255) * clamp(b, 0, 255) / 512` over the
-    /// two halves of its accumulation. Returns the PSQT output for `bucket`.
+    /// two halves of its accumulation. Also lists the output's nonzero 4-byte chunks
+    /// in `nnz` (empty on entry). Returns the PSQT output for `bucket`.
     pub fn transform(
         &self,
         acc: &Accumulator,
         stm: Color,
         output: &mut [u8; HALF_DIMENSIONS],
         bucket: usize,
+        nnz: &mut NonZeroChunks,
     ) -> i32 {
         let perspectives = [stm, !stm];
         let psqt = (acc.psqt_accumulation[perspectives[0].index()][bucket]
@@ -304,13 +376,13 @@ impl FeatureTransformer {
 
         const HALF: usize = HALF_DIMENSIONS / 2;
         for (p, &c) in perspectives.iter().enumerate() {
-            let a = &acc.accumulation[c.index()];
-            let out = &mut output[HALF * p..HALF * (p + 1)];
-            for j in 0..HALF {
-                let s0 = i32::from(a[j]).clamp(0, FT_MAX_VAL);
-                let s1 = i32::from(a[j + HALF]).clamp(0, FT_MAX_VAL);
-                out[j] = ((s0 * s1) as u32 / 512) as u8;
-            }
+            let out: &mut [u8; HALF] = (&mut output[HALF * p..HALF * (p + 1)]).try_into().unwrap();
+            transform_half(
+                &acc.accumulation[c.index()],
+                out,
+                (p * HALF / 4) as u16,
+                nnz,
+            );
         }
         psqt
     }
