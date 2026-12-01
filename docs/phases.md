@@ -11,7 +11,7 @@ reference source is at `/Users/jcarley/Downloads/stockfish/src`.
 | 2nd | 5. Deferred tidy-ups | small to medium | ✅ Complete |
 | 3rd | 1. Syzygy endgame tablebases | large | ✅ Complete |
 | 4th | 4. Remaining options and small features | small | ✅ Complete |
-| 5th | 3. Hand-written vector code for the network (SIMD) | medium to large | Not started |
+| 5th | 3. Hand-written vector code for the network (SIMD) | medium to large | ✅ Complete (NEON; x86 deferred) |
 
 Why this order:
 
@@ -86,6 +86,18 @@ Add `std::arch` kernels, keeping the current scalar code as the fallback.
   and adds per-architecture `unsafe` code that each needs testing.
 - **Rule:** results must stay bit-identical. The bench result must remain 2497913
   nodes.
+
+**Outcome:**
+- **Done (NEON, chosen at run time):** sparse `fc_0` with broadcast `sdot` (plus a
+  plain-NEON version for CPUs without dotprod), a NEON transform that lists the
+  nonzero chunks, the accumulator copy fused into the tile update, and a
+  vectorizable squared ReLU. Bench ~958k → ~1.085M nodes/s (+13%, ~68% of C++),
+  bit-identical.
+- **Deferred:** x86 SSE/AVX2 kernels, until x86 can be run (this Mac has no Rosetta);
+  x86 builds use the portable code.
+- **Remaining gap is mostly outside the network:** per node, search, move picker,
+  TT and `do_move` cost ~2× C++ (C++'s `MovePicker` constructor and `memmove`
+  barely register in its profile).
 
 ## 4. Remaining options and small features
 
