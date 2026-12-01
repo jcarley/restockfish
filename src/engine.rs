@@ -172,6 +172,12 @@ impl Engine {
         }
     }
 
+    /// The threads that will search (C++ `thread_allocation_information_as_string`).
+    /// Only one search thread exists so far, whatever the `Threads` option says.
+    pub fn thread_allocation_information(&self) -> String {
+        "Using 1 thread".to_string()
+    }
+
     /// Hash table occupation in per mille, counting entries up to `max_age` searches old.
     pub fn hashfull(&self, max_age: u8) -> i32 {
         self.tt.hashfull(max_age)
@@ -287,7 +293,8 @@ impl Engine {
     }
 
     /// Handles the arguments of a UCI `setoption` command. Returns a message for the
-    /// GUI, if any (C++ prints `No such option: <name>`).
+    /// GUI, if any: `No such option: <name>`, or the `info string` C++ prints for
+    /// `Threads`.
     pub fn setoption(&mut self, args: &str) -> Option<String> {
         match self.options.setoption(args) {
             SetOutcome::NoSuchOption(name) => Some(format!("No such option: {name}")),
@@ -301,6 +308,13 @@ impl Engine {
                         self.load_network(&file);
                     }
                     "Hash" => self.set_tt_size(self.settings.hash_mb as usize),
+                    // C++ reports the new thread allocation.
+                    "Threads" => {
+                        return Some(format!(
+                            "info string {}",
+                            self.thread_allocation_information()
+                        ));
+                    }
                     "Clear Hash" => self.search_clear(),
                     _ => {}
                 }

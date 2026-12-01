@@ -5,6 +5,7 @@
 //! Restockfish: a Rust port of the Stockfish chess engine.
 
 pub mod attacks;
+pub mod benchmark;
 pub mod bitboard;
 pub mod engine;
 pub mod evaluate;

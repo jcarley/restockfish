@@ -4,13 +4,15 @@
 
 //! The UCI protocol front end. Port of Stockfish `uci.h` / `uci.cpp`.
 //!
-//! Not ported yet: search output (`info ... score`, WDL) and `bench`/`speedtest`.
-//! Until the search is ported, `go` replies with the first legal move, but already
-//! runs on a background thread, so `stop`, `ponderhit` and `isready` work during it.
+//! `go` searches on a background thread, so `stop`, `ponderhit` and `isready` work
+//! during it. Not ported yet: `speedtest`.
 
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use crate::benchmark;
 use crate::engine::{Engine, Limits};
 use crate::position::START_FEN;
 use crate::search::{InfoFull, InfoIteration, InfoShort, SearchListener};
@@ -206,6 +208,32 @@ impl SearchListener for UciListener {
     }
 }
 
+/// A [`UciListener`] that also records the node count of the last PV line (the
+/// searched nodes, for `bench`).
+struct NodeCountingListener {
+    inner: UciListener,
+    nodes: AtomicU64,
+}
+
+impl SearchListener for NodeCountingListener {
+    fn on_update_no_moves(&self, info: &InfoShort) {
+        self.inner.on_update_no_moves(info);
+    }
+
+    fn on_update_full(&self, info: &InfoFull) {
+        self.nodes.store(info.nodes, Ordering::Relaxed);
+        self.inner.on_update_full(info);
+    }
+
+    fn on_iter(&self, info: &InfoIteration) {
+        self.inner.on_iter(info);
+    }
+
+    fn on_bestmove(&self, bestmove: &str, ponder: &str) {
+        self.inner.on_bestmove(bestmove, ponder);
+    }
+}
+
 /// The UCI command interpreter (C++ `UCIEngine`), writing responses to `out`.
 pub struct UciEngine {
     engine: Engine,
@@ -294,14 +322,13 @@ impl UciEngine {
                 Ok(())
             }
             "setoption" => {
-                self.engine.wait_for_search_finished();
-                if let Some(msg) = self.engine.setoption(rest) {
-                    self.line(&msg);
-                }
+                self.setoption(rest);
                 Ok(())
             }
             "go" => {
-                self.info_string("Using 1 thread");
+                // Sent after `go` for old GUIs and python-chess.
+                let threads = self.engine.thread_allocation_information();
+                self.info_string(&threads);
                 self.go(rest)
             }
             "position" => self.position(rest),
@@ -323,16 +350,14 @@ impl UciEngine {
                 self.line(&compiler_info());
                 Ok(())
             }
-            "eval" => self.verify_network().map(|()| {
-                let trace = self.engine.trace_eval();
-                self.line(&format!("\n{trace}"));
-            }),
+            "eval" => self.eval(),
             "export_net" => {
                 let message = self.engine.export_network(rest.split_whitespace().next());
                 self.line(&message);
                 Ok(())
             }
-            "bench" | "speedtest" => {
+            "bench" => self.bench(rest),
+            "speedtest" => {
                 self.info_string(&format!("{token} is not implemented yet"));
                 Ok(())
             }
@@ -382,7 +407,23 @@ impl UciEngine {
         }
     }
 
-    fn go(&mut self, args: &str) -> Result<(), Failure> {
+    fn setoption(&mut self, args: &str) {
+        self.engine.wait_for_search_finished();
+        if let Some(msg) = self.engine.setoption(args) {
+            self.line(&msg);
+        }
+    }
+
+    fn eval(&mut self) -> Result<(), Failure> {
+        self.verify_network()?;
+        let trace = self.engine.trace_eval();
+        self.line(&format!("\n{trace}"));
+        Ok(())
+    }
+
+    /// Starts a search (in the background) or runs perft, with `listener` receiving
+    /// the search output. Returns the perft node count, or 0 for a search.
+    fn go_with(&mut self, args: &str, listener: Arc<dyn SearchListener>) -> Result<u64, Failure> {
         let limits =
             parse_limits(args).map_err(|token| format!("Invalid argument for '{token}'"))?;
         // Like C++, perft and search both require the network.
@@ -395,13 +436,76 @@ impl UciEngine {
                 self.line(&format!("{m}: {n}"));
             }
             self.line(&format!("\nNodes searched: {nodes}\n"));
-            return Ok(());
+            return Ok(nodes);
         }
 
+        self.engine.go(limits, listener);
+        Ok(0)
+    }
+
+    fn go(&mut self, args: &str) -> Result<(), Failure> {
         let listener = Arc::new(UciListener {
             out: self.out.clone(),
         });
-        self.engine.go(limits, listener);
+        self.go_with(args, listener).map(|_| ())
+    }
+
+    /// `bench [ttSize] [threads] [limit] [fenFile] [limitType]`: searches a list of
+    /// positions and reports the total node count (the "bench signature") and speed
+    /// on stderr, like C++. Engine output goes to stdout as usual.
+    fn bench(&mut self, args: &str) -> Result<(), Failure> {
+        let list = benchmark::setup_bench(&self.engine.position().fen(), args).map_err(|msg| {
+            eprintln!("{msg}");
+            Failure::Terminate
+        })?;
+        let num = list
+            .iter()
+            .filter(|c| c.starts_with("go ") || c.starts_with("eval"))
+            .count();
+
+        let mut nodes = 0;
+        let mut cnt = 1;
+        let mut start = Instant::now();
+
+        for cmd in &list {
+            let (token, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
+            match token {
+                "go" | "eval" => {
+                    eprintln!("\nPosition: {cnt}/{num} ({})", self.engine.position().fen());
+                    cnt += 1;
+                    if token == "go" {
+                        let listener = Arc::new(NodeCountingListener {
+                            inner: UciListener {
+                                out: self.out.clone(),
+                            },
+                            nodes: AtomicU64::new(0),
+                        });
+                        nodes += self.go_with(rest, listener.clone())?;
+                        self.engine.wait_for_search_finished();
+                        nodes += listener.nodes.load(Ordering::Relaxed);
+                    } else {
+                        self.eval()?;
+                    }
+                }
+                "setoption" => self.setoption(rest),
+                "position" => self.position(rest)?,
+                "ucinewgame" => {
+                    self.engine.search_clear(); // may take a while
+                    start = Instant::now();
+                }
+                _ => {}
+            }
+        }
+
+        // + 1 avoids dividing by zero.
+        let elapsed = start.elapsed().as_millis() as u64 + 1;
+        eprintln!(
+            "\n===========================\n\
+             Total time (ms) : {elapsed}\n\
+             Nodes searched  : {nodes}\n\
+             Nodes/second    : {}",
+            1000 * nodes / elapsed
+        );
         Ok(())
     }
 
@@ -593,12 +697,12 @@ mod tests {
         let (out, _) = run_script("position startpos moves e2e4\nflip\nd\n");
         assert!(out.contains("Fen: rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
 
-        let (out, _) = run_script("setoption name Nope value 3\nfoo bar\n# comment\n\nbench\n");
+        let (out, _) = run_script("setoption name Nope value 3\nfoo bar\n# comment\n\nspeedtest\n");
         assert_eq!(
             out,
             "No such option: Nope\n\
              Unknown command: 'foo bar'. Type help for more information.\n\
-             info string bench is not implemented yet\n"
+             info string speedtest is not implemented yet\n"
         );
     }
 

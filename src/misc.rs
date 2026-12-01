@@ -8,6 +8,8 @@
 ///
 /// Its output must match the C++ bit-for-bit: magic numbers are found by
 /// searching this sequence from fixed seeds.
+use std::mem::MaybeUninit;
+
 pub struct Prng {
     s: u64,
 }
@@ -40,16 +42,20 @@ pub const fn prng_step(mut s: u64) -> (u64, u64) {
 }
 
 /// Fixed-capacity list stored inline (C++ `ValueList`). Dereferences to `[T]`.
+/// The storage starts uninitialized, like the C++ array: these lists live on hot
+/// paths, where zero-filling the whole capacity costs more than the pushes.
 #[derive(Clone, Copy)]
 pub struct ValueList<T: Copy + Default, const N: usize> {
-    values: [T; N],
+    /// Invariant: `values[..len]` are initialized.
+    values: [MaybeUninit<T>; N],
     len: usize,
 }
 
 impl<T: Copy + Default, const N: usize> ValueList<T, N> {
+    #[inline(always)]
     pub fn new() -> Self {
         ValueList {
-            values: [T::default(); N],
+            values: [const { MaybeUninit::uninit() }; N],
             len: 0,
         }
     }
@@ -57,7 +63,7 @@ impl<T: Copy + Default, const N: usize> ValueList<T, N> {
     #[inline(always)]
     pub fn push(&mut self, value: T) {
         debug_assert!(self.len < N, "ValueList capacity {N} exceeded");
-        self.values[self.len] = value;
+        self.values[self.len] = MaybeUninit::new(value);
         self.len += 1;
     }
 
@@ -87,7 +93,9 @@ impl<T: Copy + Default, const N: usize> std::ops::Deref for ValueList<T, N> {
 
     #[inline(always)]
     fn deref(&self) -> &[T] {
-        &self.values[..self.len]
+        // SAFETY: the first `len` values are initialized (see `push`), and
+        // `MaybeUninit<T>` has the layout of `T`.
+        unsafe { std::slice::from_raw_parts(self.values.as_ptr().cast::<T>(), self.len) }
     }
 }
 

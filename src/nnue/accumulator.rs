@@ -14,7 +14,9 @@
 //! All arithmetic is wrapping i16/i32, as in the C++ vector code, so the order of
 //! additions doesn't affect the result.
 
-use super::feature_transformer::{Accumulator, FeatureTransformer, HALF_DIMENSIONS, PSQT_BUCKETS};
+use super::feature_transformer::{
+    Accumulator, FeatureChanges, FeatureTransformer, HALF_DIMENSIONS, PSQT_BUCKETS,
+};
 use super::features::{full_threats, half_ka_v2_hm, pp_3wide};
 use crate::bitboard::Bitboard;
 use crate::position::Position;
@@ -342,18 +344,16 @@ fn apply_combined(
 ) {
     to_acc.copy_from_slice(from_acc);
     to_psqt.copy_from_slice(from_psqt);
-    for &i in psq_removed {
-        ft.apply_psq(to_acc, to_psqt, usize::from(i), false);
-    }
-    for &i in psq_added {
-        ft.apply_psq(to_acc, to_psqt, usize::from(i), true);
-    }
-    for &i in thr_removed {
-        ft.apply_threat(to_acc, to_psqt, usize::from(i), false);
-    }
-    for &i in thr_added {
-        ft.apply_threat(to_acc, to_psqt, usize::from(i), true);
-    }
+    ft.apply_changes(
+        to_acc,
+        to_psqt,
+        &FeatureChanges {
+            psq_removed,
+            psq_added,
+            threat_removed: thr_removed,
+            threat_added: thr_added,
+        },
+    );
 }
 
 /// Computes `target` from `computed` for one perspective. Forward: `target` is the
@@ -582,22 +582,16 @@ fn update_accumulator_hybrid(
     );
 
     // Bring the new king square's entry up to date.
-    for &i in new_remove.iter() {
-        ft.apply_psq(
-            &mut new_entry.accumulation,
-            &mut new_entry.psqt_accumulation,
-            usize::from(i),
-            false,
-        );
-    }
-    for &i in new_add.iter() {
-        ft.apply_psq(
-            &mut new_entry.accumulation,
-            &mut new_entry.psqt_accumulation,
-            usize::from(i),
-            true,
-        );
-    }
+    ft.apply_changes(
+        &mut new_entry.accumulation,
+        &mut new_entry.psqt_accumulation,
+        &FeatureChanges {
+            psq_removed: &new_remove,
+            psq_added: &new_add,
+            threat_removed: &[],
+            threat_added: &[],
+        },
+    );
 
     // target = new entry + previous accumulator - (old entry corrected to the previous board) ± threats
     let to_acc = &mut target.acc.accumulation[p];
@@ -612,18 +606,17 @@ fn update_accumulator_hybrid(
             .wrapping_add(computed.acc.psqt_accumulation[p][j])
             .wrapping_sub(old_entry.psqt_accumulation[j]);
     }
-    for &i in old_remove.iter() {
-        ft.apply_psq(to_acc, to_psqt, usize::from(i), true);
-    }
-    for &i in old_add.iter() {
-        ft.apply_psq(to_acc, to_psqt, usize::from(i), false);
-    }
-    for &i in thr_removed.iter() {
-        ft.apply_threat(to_acc, to_psqt, usize::from(i), false);
-    }
-    for &i in thr_added.iter() {
-        ft.apply_threat(to_acc, to_psqt, usize::from(i), true);
-    }
+    // Subtracting the old entry's corrections: its removals add back, its additions go.
+    ft.apply_changes(
+        to_acc,
+        to_psqt,
+        &FeatureChanges {
+            psq_removed: &old_add,
+            psq_added: &old_remove,
+            threat_removed: &thr_removed,
+            threat_added: &thr_added,
+        },
+    );
 
     new_entry.pieces = *current;
     new_entry.piece_bb = pos.pieces();
@@ -647,22 +640,16 @@ fn update_accumulator_refresh_cache(
     let changed = changed_pieces(&entry.pieces, pos.board());
     let removed = psq_indices(perspective, changed & entry.piece_bb, &entry.pieces, ksq);
     let added = psq_indices(perspective, changed & pos.pieces(), pos.board(), ksq);
-    for &i in removed.iter() {
-        ft.apply_psq(
-            &mut entry.accumulation,
-            &mut entry.psqt_accumulation,
-            usize::from(i),
-            false,
-        );
-    }
-    for &i in added.iter() {
-        ft.apply_psq(
-            &mut entry.accumulation,
-            &mut entry.psqt_accumulation,
-            usize::from(i),
-            true,
-        );
-    }
+    ft.apply_changes(
+        &mut entry.accumulation,
+        &mut entry.psqt_accumulation,
+        &FeatureChanges {
+            psq_removed: &removed,
+            psq_added: &added,
+            threat_removed: &[],
+            threat_added: &[],
+        },
+    );
     entry.pieces = *pos.board();
     entry.piece_bb = pos.pieces();
 
@@ -676,9 +663,16 @@ fn update_accumulator_refresh_cache(
     );
     to_acc.copy_from_slice(&entry.accumulation);
     to_psqt.copy_from_slice(&entry.psqt_accumulation);
-    for &i in active.iter() {
-        ft.apply_threat(to_acc, to_psqt, usize::from(i), true);
-    }
+    ft.apply_changes(
+        to_acc,
+        to_psqt,
+        &FeatureChanges {
+            psq_removed: &[],
+            psq_added: &[],
+            threat_removed: &[],
+            threat_added: &active,
+        },
+    );
     state.computed[p] = true;
 }
 

@@ -50,12 +50,15 @@ impl<const IN: usize, const OUT: usize> AffineTransform<IN, OUT> {
     #[inline]
     pub fn propagate(&self, input: &[u8], output: &mut [i32; OUT]) {
         debug_assert!(input.len() >= IN);
+        debug_assert!(input[..IN].iter().all(|&x| x <= 127));
         for (j, out) in output.iter_mut().enumerate() {
             let row = &self.weights[j * Self::PADDED_IN..j * Self::PADDED_IN + IN];
             let dot: i32 = row
                 .iter()
                 .zip(&input[..IN])
-                .map(|(&w, &x)| i32::from(w) * i32::from(x))
+                // Inputs are at most 127, so reading them as i8 is exact, and an
+                // i8 · i8 product compiles to signed dot-product instructions.
+                .map(|(&w, &x)| i32::from(w) * i32::from(x as i8))
                 .sum();
             *out = self.biases[j] + dot;
         }

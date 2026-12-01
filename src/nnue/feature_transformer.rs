@@ -16,6 +16,20 @@ use crate::types::Color;
 pub const HALF_DIMENSIONS: usize = 1024;
 pub const PSQT_BUCKETS: usize = 8;
 
+/// Accumulator lanes updated per pass in [`FeatureTransformer::apply_changes`]
+/// (8 NEON / 4 AVX2 registers of i16).
+const TILE: usize = 64;
+
+/// Feature indices to remove and add for one perspective.
+#[derive(Clone, Copy)]
+pub struct FeatureChanges<'a> {
+    pub psq_removed: &'a [u16],
+    pub psq_added: &'a [u16],
+    /// Threat and pawn-pair features (both index the threat/pawn-pair weights).
+    pub threat_removed: &'a [u16],
+    pub threat_added: &'a [u16],
+}
+
 pub const PSQ_DIMENSIONS: usize = half_ka_v2_hm::DIMENSIONS as usize;
 pub const THREAT_DIMENSIONS: usize = full_threats::DIMENSIONS as usize;
 pub const PAIR_DIMENSIONS: usize = pp_3wide::DIMENSIONS as usize;
@@ -99,6 +113,100 @@ impl FeatureTransformer {
         r.leb128(pair_psqt)?;
         r.leb128(&mut self.weights)?;
         r.leb128(&mut self.psqt_weights)
+    }
+
+    /// Applies a set of feature changes to `acc`/`psqt` in place: subtracts the
+    /// weights of the removed features and adds those of the added ones. Works on
+    /// register-sized tiles (each tile is loaded and stored once for all features,
+    /// like the C++ SIMD path). Wrapping sums are order-independent, so the result is
+    /// the same as applying the features one by one.
+    pub fn apply_changes(
+        &self,
+        acc: &mut [i16; HALF_DIMENSIONS],
+        psqt: &mut [i32; PSQT_BUCKETS],
+        changes: &FeatureChanges,
+    ) {
+        let FeatureChanges {
+            psq_removed,
+            psq_added,
+            threat_removed,
+            threat_added,
+        } = *changes;
+
+        for (t, chunk) in acc.as_chunks_mut::<TILE>().0.iter_mut().enumerate() {
+            let base = t * TILE;
+            let mut tile = *chunk;
+            for &i in psq_removed {
+                let w = self.psq_tile(i, base);
+                for k in 0..TILE {
+                    tile[k] = tile[k].wrapping_sub(w[k]);
+                }
+            }
+            for &i in psq_added {
+                let w = self.psq_tile(i, base);
+                for k in 0..TILE {
+                    tile[k] = tile[k].wrapping_add(w[k]);
+                }
+            }
+            for &i in threat_removed {
+                let w = self.threat_tile(i, base);
+                for k in 0..TILE {
+                    tile[k] = tile[k].wrapping_sub(i16::from(w[k]));
+                }
+            }
+            for &i in threat_added {
+                let w = self.threat_tile(i, base);
+                for k in 0..TILE {
+                    tile[k] = tile[k].wrapping_add(i16::from(w[k]));
+                }
+            }
+            *chunk = tile;
+        }
+
+        for &i in psq_removed {
+            let p = self.psqt_row(&self.psqt_weights, i);
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_sub(w));
+        }
+        for &i in psq_added {
+            let p = self.psqt_row(&self.psqt_weights, i);
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_add(w));
+        }
+        for &i in threat_removed {
+            let p = self.psqt_row(&self.threat_and_pp_psqt_weights, i);
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_sub(w));
+        }
+        for &i in threat_added {
+            let p = self.psqt_row(&self.threat_and_pp_psqt_weights, i);
+            psqt.iter_mut()
+                .zip(p)
+                .for_each(|(a, &w)| *a = a.wrapping_add(w));
+        }
+    }
+
+    #[inline(always)]
+    fn psq_tile(&self, feature: u16, base: usize) -> &[i16; TILE] {
+        let start = usize::from(feature) * HALF_DIMENSIONS + base;
+        self.weights[start..start + TILE].try_into().unwrap()
+    }
+
+    #[inline(always)]
+    fn threat_tile(&self, feature: u16, base: usize) -> &[i8; TILE] {
+        let start = usize::from(feature) * HALF_DIMENSIONS + base;
+        self.threat_and_pp_weights[start..start + TILE]
+            .try_into()
+            .unwrap()
+    }
+
+    #[inline(always)]
+    fn psqt_row<'w>(&self, table: &'w [i32], feature: u16) -> &'w [i32; PSQT_BUCKETS] {
+        let start = usize::from(feature) * PSQT_BUCKETS;
+        table[start..start + PSQT_BUCKETS].try_into().unwrap()
     }
 
     /// Adds (or subtracts) one piece-square feature's weights.

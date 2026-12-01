@@ -73,3 +73,24 @@ fn search_output_matches_stockfish() {
     }
     assert_eq!(got.len(), expected.len());
 }
+
+#[test]
+fn bench_signature_matches_stockfish() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join("nn-1a298aa575a0.nnue").exists() {
+        eprintln!("skipping: network file not found");
+        return;
+    }
+    // Depth 7 keeps debug builds quick; `bench` (depth 13) gives 2497913 in C++.
+    let out = Command::new(env!("CARGO_BIN_EXE_restockfish"))
+        .current_dir(root)
+        .args(["bench", "16", "1", "7"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("\nPosition: 51/51 ("), "{stderr}");
+    assert!(stderr.contains("\nNodes searched  : 108256\n"), "{stderr}");
+    assert_eq!(stdout.matches("\nbestmove ").count(), 51);
+}

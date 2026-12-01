@@ -6,3 +6,7 @@ description = "A Rust port of the Stockfish chess engine"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
