@@ -86,7 +86,7 @@ cargo fmt                   # format (cargo fmt --check in CI-style checks)
 - `position.rs` tests check every incrementally updated key/field against a from-scratch `from_fen(fen())` after each move.
 - Reference C++ engine: `/Users/jcarley/Downloads/stockfish/stockfish-macos-universal` (runs; quarantine cleared). Diff against it by piping the same UCI script into both binaries — `uci`, `d` (FEN/Key/Checkers) and `go perft` divides are verified identical. The local C++ toolchain is broken (missing libc++ headers), so C++ test harnesses can't be compiled.
 - NNUE net: `nn-1a298aa575a0.nnue` (99 MB, SHA-256 prefix verified) is in the repo root, gitignored. Re-download with `make net` if missing.
-- Syzygy tablebases: the 3-4-5-man set (290 files, 988 MB, SHA-256 verified against `https://tablebase.lichess.ovh/tables/standard/sha256`) is in `syzygy/` in the repo root, gitignored; downloaded from `https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl/` and `.../3-4-5-dtz/`. Tests that need it skip when it's missing. Compare against C++ with `setoption name SyzygyPath value <repo>/syzygy` in both engines.
+- Syzygy tablebases: the 3-4-5-man set (290 files, 988 MB, SHA-256 verified against `https://tablebase.lichess.ovh/tables/standard/sha256`) is in `syzygy/` in the repo root, gitignored; downloaded from `https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl/` and `.../3-4-5-dtz/`. `make syzygy` (re)downloads them, resumably (present files are skipped), into `syzygy/` or `SYZYGY_DIR=<path>`, then verifies every file present against the mirror's SHA-256 list. Tests that need it skip when it's missing. Compare against C++ with `setoption name SyzygyPath value <repo>/syzygy` in both engines.
 
 ### Cross-platform release builds (Makefile)
 
@@ -97,3 +97,4 @@ cargo fmt                   # format (cargo fmt --check in CI-style checks)
 - `make linux` — static musl binaries (x86_64, arm64) via `cargo zigbuild`
 - `make windows` — `x86_64-pc-windows-gnu` `.exe` via `cargo zigbuild`
 - `make all` — all of the above
+- `make net` — download the NNUE network; `make syzygy [SYZYGY_DIR=path]` — download and verify the 3-4-5-man Syzygy tablebases (not needed for builds)

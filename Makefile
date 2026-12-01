@@ -23,12 +23,16 @@ TARGETS := $(MAC_ARM) $(MAC_X86) $(LINUX_X86) $(LINUX_ARM) $(WINDOWS_X86)
 NET     := nn-1a298aa575a0.nnue
 NET_URL := https://tests.stockfishchess.org/api/nn/$(NET)
 
+# Syzygy 3-4-5-man tablebases (290 files, ~1 GB), from the Lichess mirror.
+SYZYGY_DIR ?= syzygy
+SYZYGY_URL := https://tablebase.lichess.ovh/tables/standard
+
 CARGO     ?= cargo
 ZIGBUILD  ?= $(CARGO) zigbuild
 
 out = target/$(1)/$(PROFILE)/$(BIN)$(2)
 
-.PHONY: all build macos linux windows net setup clean help \
+.PHONY: all build macos linux windows net syzygy setup clean help \
         $(MAC_ARM) $(MAC_X86) $(LINUX_X86) $(LINUX_ARM) $(WINDOWS_X86)
 
 all: macos linux windows ## Build CLI binaries for macOS, Linux and Windows
@@ -89,6 +93,25 @@ setup: ## Install rustup targets, zig and cargo-zigbuild
 	rustup target add $(TARGETS)
 	@command -v zig >/dev/null || brew install zig
 	@command -v cargo-zigbuild >/dev/null || $(CARGO) install --locked cargo-zigbuild
+
+# Resumable: files already present are skipped, and partial downloads (.part) are
+# only renamed when complete. Every file present is then checked against the
+# mirror's published SHA-256 list. To redownload everything, delete the folder first.
+syzygy: ## Download the 3-4-5-man Syzygy tablebases into $(SYZYGY_DIR) (SYZYGY_DIR=path to change)
+	mkdir -p "$(SYZYGY_DIR)"
+	@for set in 3-4-5-wdl 3-4-5-dtz; do \
+		curl -fsS "$(SYZYGY_URL)/$$set/" | grep -o 'href="[^"]*\.rtb[wz]"' | sed 's/href="//; s/"$$//' | \
+		while read -r f; do \
+			[ -f "$(SYZYGY_DIR)/$$f" ] && continue; \
+			echo "  $$set/$$f"; \
+			curl -fsS --retry 3 -o "$(SYZYGY_DIR)/$$f.part" "$(SYZYGY_URL)/$$set/$$f" \
+				&& mv "$(SYZYGY_DIR)/$$f.part" "$(SYZYGY_DIR)/$$f" || exit 1; \
+		done || exit 1; \
+	done
+	@curl -fsS "$(SYZYGY_URL)/sha256" | grep -E '\.rtb[wz]$$' > "$(SYZYGY_DIR)/.sha256.tmp"
+	@cd "$(SYZYGY_DIR)" && shasum -a 256 -c --quiet --ignore-missing .sha256.tmp \
+		&& echo "Syzygy: $$(ls *.rtbw | wc -l | tr -d ' ') WDL and $$(ls *.rtbz | wc -l | tr -d ' ') DTZ files verified in $(SYZYGY_DIR)"; \
+		status=$$?; rm -f .sha256.tmp; exit $$status
 
 clean: ## Remove build outputs
 	$(CARGO) clean
