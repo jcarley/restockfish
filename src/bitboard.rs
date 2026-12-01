@@ -194,12 +194,16 @@ pub fn pretty(b: Bitboard) -> String {
 
 // ---- operators ------------------------------------------------------------
 
-macro_rules! bit_ops {
+crate::types::bit_ops!(Bitboard:
+    BitAnd bitand BitAndAssign bitand_assign &;
+    BitOr bitor BitOrAssign bitor_assign |;
+    BitXor bitxor BitXorAssign bitxor_assign ^;
+);
+
+/// The same operators between a bitboard and a square (as a one-square bitboard),
+/// in either order.
+macro_rules! square_bit_ops {
     ($($Trait:ident $method:ident $AssignTrait:ident $assign:ident $op:tt;)*) => {$(
-        impl $Trait for Bitboard {
-            type Output = Bitboard;
-            fn $method(self, rhs: Bitboard) -> Bitboard { Bitboard(self.0 $op rhs.0) }
-        }
         impl $Trait<Square> for Bitboard {
             type Output = Bitboard;
             fn $method(self, rhs: Square) -> Bitboard { Bitboard(self.0 $op rhs.bb().0) }
@@ -208,16 +212,13 @@ macro_rules! bit_ops {
             type Output = Bitboard;
             fn $method(self, rhs: Bitboard) -> Bitboard { Bitboard(self.bb().0 $op rhs.0) }
         }
-        impl $AssignTrait for Bitboard {
-            fn $assign(&mut self, rhs: Bitboard) { self.0 = self.0 $op rhs.0; }
-        }
         impl $AssignTrait<Square> for Bitboard {
             fn $assign(&mut self, rhs: Square) { self.0 = self.0 $op rhs.bb().0; }
         }
     )*};
 }
 
-bit_ops! {
+square_bit_ops! {
     BitAnd bitand BitAndAssign bitand_assign &;
     BitOr bitor BitOrAssign bitor_assign |;
     BitXor bitxor BitXorAssign bitxor_assign ^;
@@ -260,6 +261,8 @@ impl Iterator for BitboardIter {
 }
 
 impl ExactSizeIterator for BitboardIter {}
+
+impl std::iter::FusedIterator for BitboardIter {}
 
 impl IntoIterator for Bitboard {
     type Item = Square;

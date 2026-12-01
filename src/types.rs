@@ -7,9 +7,7 @@
 //! The C++ enums with arithmetic are modeled as `#[repr(transparent)]` newtypes with
 //! associated constants, e.g. `Square::E4`, `PieceType::KNIGHT`.
 
-use std::ops::{
-    Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, Mul, Neg, Not, Sub, SubAssign,
-};
+use std::ops::{Add, AddAssign, Mul, Neg, Not, Sub, SubAssign};
 
 pub type Key = u64;
 
@@ -21,6 +19,49 @@ pub const fn make_key(seed: u64) -> Key {
     seed.wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407)
 }
+
+/// `index()` (the value as an array index) for `u8` newtypes, and `iter()` (every
+/// value from 0 to `NB - 1`) for the listed types that are fully enumerable.
+macro_rules! index_and_iter {
+    (index: $($T:ident),*; iter: $($I:ident),*) => {
+        $(impl $T {
+            #[inline(always)]
+            pub const fn index(self) -> usize {
+                self.0 as usize
+            }
+        })*
+        $(impl $I {
+            /// All values in order (for `Square`, A1 to H8).
+            pub fn iter() -> impl DoubleEndedIterator<Item = $I> {
+                (0..$I::NB as u8).map($I)
+            }
+        })*
+    };
+}
+
+index_and_iter!(
+    index: Color, CastlingRights, PieceType, Piece, File, Rank, Square;
+    iter: File, Rank, Square
+);
+
+/// Bitwise operators (and their assigning forms) between two values of a newtype:
+/// `bit_ops!(T: BitAnd bitand BitAndAssign bitand_assign &; ...)`.
+macro_rules! bit_ops {
+    ($T:ty: $($Trait:ident $method:ident $AssignTrait:ident $assign:ident $op:tt;)*) => {$(
+        impl std::ops::$Trait for $T {
+            type Output = $T;
+            fn $method(self, rhs: $T) -> $T {
+                Self(self.0 $op rhs.0)
+            }
+        }
+        impl std::ops::$AssignTrait for $T {
+            fn $assign(&mut self, rhs: $T) {
+                self.0 = self.0 $op rhs.0;
+            }
+        }
+    )*};
+}
+pub(crate) use bit_ops;
 
 // ---------------------------------------------------------------------------
 // Color
@@ -34,10 +75,6 @@ impl Color {
     pub const WHITE: Color = Color(0);
     pub const BLACK: Color = Color(1);
     pub const NB: usize = 2;
-
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
 
     /// Toggle color (C++ `operator~`).
     pub const fn flip(self) -> Color {
@@ -84,10 +121,6 @@ impl CastlingRights {
 
     pub const NB: usize = 16;
 
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-
     /// The subset of these rights belonging to color `c` (C++ `Color & CastlingRights`).
     pub const fn for_color(self, c: Color) -> CastlingRights {
         let side = if c.0 == Color::WHITE.0 {
@@ -103,31 +136,10 @@ impl CastlingRights {
     }
 }
 
-impl BitAnd for CastlingRights {
-    type Output = CastlingRights;
-    fn bitand(self, rhs: CastlingRights) -> CastlingRights {
-        CastlingRights(self.0 & rhs.0)
-    }
-}
-
-impl BitOr for CastlingRights {
-    type Output = CastlingRights;
-    fn bitor(self, rhs: CastlingRights) -> CastlingRights {
-        CastlingRights(self.0 | rhs.0)
-    }
-}
-
-impl BitAndAssign for CastlingRights {
-    fn bitand_assign(&mut self, rhs: CastlingRights) {
-        self.0 &= rhs.0;
-    }
-}
-
-impl BitOrAssign for CastlingRights {
-    fn bitor_assign(&mut self, rhs: CastlingRights) {
-        self.0 |= rhs.0;
-    }
-}
+bit_ops!(CastlingRights:
+    BitAnd bitand BitAndAssign bitand_assign &;
+    BitOr bitor BitOrAssign bitor_assign |;
+);
 
 impl Not for CastlingRights {
     type Output = CastlingRights;
@@ -270,10 +282,6 @@ impl PieceType {
     pub const KING: PieceType = PieceType(6);
     pub const ALL: PieceType = PieceType(0);
     pub const NB: usize = 8;
-
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -298,10 +306,6 @@ impl Piece {
 
     pub const fn new(c: Color, pt: PieceType) -> Piece {
         Piece((c.0 << 3) + pt.0)
-    }
-
-    pub const fn index(self) -> usize {
-        self.0 as usize
     }
 
     pub const fn type_of(self) -> PieceType {
@@ -385,14 +389,6 @@ impl File {
     pub const G: File = File(6);
     pub const H: File = File(7);
     pub const NB: usize = 8;
-
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-
-    pub fn iter() -> impl DoubleEndedIterator<Item = File> {
-        (0..File::NB as u8).map(File)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -410,17 +406,9 @@ impl Rank {
     pub const R8: Rank = Rank(7);
     pub const NB: usize = 8;
 
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-
     /// This rank from `c`'s point of view (RANK_1 for white is RANK_8 for black).
     pub const fn relative(self, c: Color) -> Rank {
         Rank(self.0 ^ (c.0 * 7))
-    }
-
-    pub fn iter() -> impl DoubleEndedIterator<Item = Rank> {
-        (0..Rank::NB as u8).map(Rank)
     }
 }
 
@@ -462,10 +450,6 @@ impl Square {
         Square((r.0 << 3) + f.0)
     }
 
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-
     pub const fn is_ok(self) -> bool {
         self.0 <= Square::H8.0
     }
@@ -495,11 +479,6 @@ impl Square {
 
     pub const fn relative_rank(self, c: Color) -> Rank {
         self.rank().relative(c)
-    }
-
-    /// All 64 board squares, A1 to H8.
-    pub fn iter() -> impl DoubleEndedIterator<Item = Square> {
-        (0..Square::NB as u8).map(Square)
     }
 }
 
