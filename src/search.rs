@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crate::notation::format_move;
 use crate::position::Position;
+use crate::tt::TranspositionTable;
 use crate::types::{Color, Move};
 
 /// Search limits from a UCI `go` command (C++ `Search::LimitsType`). Times are in
@@ -140,6 +141,7 @@ pub struct SearchJob {
     pub pos: Position,
     pub limits: Limits,
     pub root_moves: Vec<Move>,
+    pub tt: Arc<TranspositionTable>,
     pub control: Arc<SearchControl>,
     pub listener: Arc<dyn SearchListener>,
 }
@@ -152,9 +154,11 @@ pub fn start_searching(job: SearchJob) {
         pos,
         limits,
         root_moves,
+        tt,
         control,
         listener,
     } = job;
+    tt.new_search();
 
     let Some(&best) = root_moves.first() else {
         // No legal moves (checkmate or stalemate).

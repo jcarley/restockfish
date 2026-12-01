@@ -18,6 +18,8 @@ pub mod perft;
 pub mod position;
 pub mod score;
 pub mod search;
+pub mod timeman;
+pub mod tt;
 pub mod types;
 pub mod uci;
 pub mod ucioption;

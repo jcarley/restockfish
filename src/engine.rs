@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use crate::evaluate;
 use crate::movegen::{GenType, MoveList};
 use crate::search::{self, SearchControl, SearchJob, SearchListener};
+use crate::tt::TranspositionTable;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -83,6 +84,8 @@ pub struct Engine {
     /// The loaded NNUE network and the `EvalFile` value it was loaded for.
     network: Option<(Arc<LoadedNetwork>, String)>,
     settings: Settings,
+    /// Shared with the search thread(s); replaced (not mutated) on resize.
+    tt: Arc<TranspositionTable>,
     control: Arc<SearchControl>,
     /// The running (or finished but not yet joined) search, if any.
     search_thread: Option<JoinHandle<()>>,
@@ -132,13 +135,31 @@ impl Engine {
             settings: Settings::from_options(&options),
             options,
             network: None,
+            tt: Arc::new(TranspositionTable::new(16)),
             control: Arc::default(),
             search_thread: None,
         };
         // C++ loads the default (embedded) network at startup; here it's read from the
         // current or binary directory if present. Loading is shared process-wide.
         engine.load_network(EVAL_FILE_DEFAULT_NAME);
+        engine.set_tt_size(engine.settings.hash_mb as usize);
         engine
+    }
+
+    /// Resizes (and clears) the transposition table. Waits for a running search.
+    pub fn set_tt_size(&mut self, mb: usize) {
+        self.wait_for_search_finished();
+        // A new table comes zeroed; one of the same size is just cleared.
+        if self.tt.cluster_count() == TranspositionTable::clusters_for(mb) {
+            self.tt.clear();
+        } else {
+            self.tt = Arc::new(TranspositionTable::new(mb));
+        }
+    }
+
+    /// Hash table occupation in per mille, counting entries up to `max_age` searches old.
+    pub fn hashfull(&self, max_age: u8) -> i32 {
+        self.tt.hashfull(max_age)
     }
 
     /// The `EvalFile` setting, or the default network name if it's empty.
@@ -256,9 +277,14 @@ impl Engine {
                 self.settings = Settings::from_options(&self.options);
                 // Other side effects (Threads, Hash, Clear Hash, SyzygyPath, NumaPolicy,
                 // Debug Log File) arrive with their subsystems.
-                if name == "EvalFile" {
-                    let file = self.eval_file();
-                    self.load_network(&file);
+                match name.as_str() {
+                    "EvalFile" => {
+                        let file = self.eval_file();
+                        self.load_network(&file);
+                    }
+                    "Hash" => self.set_tt_size(self.settings.hash_mb as usize),
+                    "Clear Hash" => self.search_clear(),
+                    _ => {}
                 }
                 None
             }
@@ -326,6 +352,7 @@ impl Engine {
             pos: self.pos.clone(),
             limits,
             root_moves,
+            tt: Arc::clone(&self.tt),
             control: Arc::clone(&self.control),
             listener,
         };
@@ -354,10 +381,11 @@ impl Engine {
         }
     }
 
-    /// `ucinewgame` / `Clear Hash`: clears search state (nothing to clear yet besides
-    /// waiting for the search, as C++ does).
+    /// `ucinewgame` / `Clear Hash`: waits for the search, then clears the
+    /// transposition table (search histories will follow with the search port).
     pub fn search_clear(&mut self) {
         self.wait_for_search_finished();
+        self.tt.clear();
     }
 }
 
@@ -480,5 +508,31 @@ mod tests {
             e.setoption("name Bogus value 1"),
             Some("No such option: Bogus".into())
         );
+    }
+
+    #[test]
+    fn hash_options_resize_and_clear_the_table() {
+        let mut e = Engine::new();
+        assert_eq!(e.tt.cluster_count(), TranspositionTable::clusters_for(16));
+
+        let (_, _, w) = e.tt.probe(42);
+        w.write(
+            42,
+            1,
+            false,
+            crate::types::Bound::EXACT,
+            5,
+            Move::NONE,
+            0,
+            e.tt.generation(),
+        );
+        assert!(e.tt.probe(42).0);
+        e.setoption("name Clear Hash");
+        assert!(!e.tt.probe(42).0, "Clear Hash empties the table");
+
+        e.setoption("name Hash value 2");
+        assert_eq!(e.tt.cluster_count(), TranspositionTable::clusters_for(2));
+        e.setoption("name Hash value 0"); // out of range: rejected, table unchanged
+        assert_eq!(e.tt.cluster_count(), TranspositionTable::clusters_for(2));
     }
 }

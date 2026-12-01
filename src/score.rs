@@ -7,7 +7,60 @@
 //! `win_rate_model`, `UCIEngine::to_cp` and `UCIEngine::wdl` from `uci.cpp`.
 
 use crate::position::Position;
-use crate::types::{PieceType, Value};
+use crate::types::{PieceType, VALUE_INFINITE, VALUE_MATE, VALUE_TB, Value, is_decisive};
+
+/// A search value as reported to the GUI (C++ `Score`): mate in N plies, a
+/// tablebase win/loss N plies from the tablebase position, or centipawns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Score {
+    /// Plies to mate; negative when getting mated.
+    Mate(i32),
+    /// Plies from the tablebase position; negative for losses.
+    Tablebase { plies: i32, win: bool },
+    /// Centipawns, via the win-rate model.
+    InternalUnits(i32),
+}
+
+impl Score {
+    pub fn new(v: Value, pos: &Position) -> Score {
+        debug_assert!(-VALUE_INFINITE < v && v < VALUE_INFINITE);
+        if !is_decisive(v) {
+            Score::InternalUnits(to_cp(v, pos))
+        } else if v.abs() <= VALUE_TB {
+            let distance = VALUE_TB - v.abs();
+            if v > 0 {
+                Score::Tablebase {
+                    plies: distance,
+                    win: true,
+                }
+            } else {
+                Score::Tablebase {
+                    plies: -distance,
+                    win: false,
+                }
+            }
+        } else {
+            let distance = VALUE_MATE - v.abs();
+            Score::Mate(if v > 0 { distance } else { -distance })
+        }
+    }
+
+    /// The UCI `score` field (C++ `UCIEngine::format_score`): `mate <moves>` or
+    /// `cp <centipawns>`, with tablebase results shown as +-20000 cp minus the distance.
+    pub fn uci(&self) -> String {
+        const TB_CP: i32 = 20000;
+        match *self {
+            Score::Mate(plies) => {
+                let moves = (if plies > 0 { plies + 1 } else { plies }) / 2;
+                format!("mate {moves}")
+            }
+            Score::Tablebase { plies, win } => {
+                format!("cp {}", (if win { TB_CP } else { -TB_CP }) - plies)
+            }
+            Score::InternalUnits(cp) => format!("cp {cp}"),
+        }
+    }
+}
 
 /// Parameters `(a, b)` of the win-rate model `1 / (1 + exp((a - eval) / b))`, fitted
 /// to fishtest LTC statistics (see github.com/official-stockfish/WDL_model).
@@ -53,6 +106,30 @@ pub fn wdl(v: Value, pos: &Position) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn score_variants_and_uci_format() {
+        use crate::types::{mate_in, mated_in};
+        let pos = Position::startpos();
+        // Mate in 1 ply = mate in 1 move; mated in 2 plies = mated in 1 move.
+        assert_eq!(Score::new(mate_in(1), &pos), Score::Mate(1));
+        assert_eq!(Score::new(mate_in(1), &pos).uci(), "mate 1");
+        assert_eq!(Score::new(mate_in(4), &pos).uci(), "mate 2");
+        assert_eq!(Score::new(mated_in(2), &pos).uci(), "mate -1");
+        assert_eq!(Score::new(mated_in(0), &pos).uci(), "mate 0");
+        // Tablebase wins/losses.
+        assert_eq!(
+            Score::new(VALUE_TB - 3, &pos),
+            Score::Tablebase {
+                plies: 3,
+                win: true
+            }
+        );
+        assert_eq!(Score::new(VALUE_TB - 3, &pos).uci(), "cp 19997");
+        assert_eq!(Score::new(-(VALUE_TB - 3), &pos).uci(), "cp -19997");
+        // Ordinary values in centipawns.
+        assert_eq!(Score::new(0, &pos).uci(), "cp 0");
+    }
 
     #[test]
     fn centipawns_and_wdl() {
