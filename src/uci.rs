@@ -1053,7 +1053,9 @@ mod tests {
     #[test]
     fn invalid_utf8_input_does_not_end_the_session() {
         let (out, code) = run_bytes(
-            b"setoption name Debug Log File value caf\xe9\nisready\n",
+            // A string option without visible effects (the missing network file
+            // isn't loaded, and the current network stays).
+            b"setoption name EvalFile value caf\xe9\nisready\n",
             &[],
         );
         assert_eq!(code, 0);
