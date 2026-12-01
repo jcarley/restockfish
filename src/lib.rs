@@ -8,10 +8,12 @@ pub mod attacks;
 pub mod bitboard;
 pub mod engine;
 pub mod evaluate;
+pub mod history;
 pub mod misc;
 pub mod movegen;
 #[cfg(test)]
 mod movegen_crosscheck;
+pub mod movepick;
 pub mod nnue;
 pub mod notation;
 pub mod perft;
