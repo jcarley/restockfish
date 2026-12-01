@@ -56,7 +56,10 @@ fn one_shot_arguments() {
     let out = engine().args(["go", "perft", "3"]).output().unwrap();
     assert!(out.status.success());
     let text = stdout(&out);
-    assert!(text.starts_with(&format!("{BANNER}info string Using 1 thread\n")));
+    // `go` first reports the processors (machine-dependent) and the threads.
+    let rest = text.strip_prefix(BANNER).unwrap();
+    assert!(rest.starts_with("info string Available processors: 0"), "{text}");
+    assert!(rest.contains("\ninfo string Using 1 thread\n"), "{text}");
     assert!(text.ends_with("\nNodes searched: 8902\n\n"));
 }
 

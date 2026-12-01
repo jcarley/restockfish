@@ -10,9 +10,10 @@
 use std::thread::JoinHandle;
 
 use crate::evaluate;
-use crate::history::SharedHistories;
 use crate::movegen::{GenType, MoveList};
-use crate::search::{self, SearchControl, SearchJob, SearchListener, SearchManager, Worker};
+use crate::search::{
+    self, SEARCH_STACK_SIZE, SearchControl, SearchJob, SearchListener, SearchThreads,
+};
 use crate::tt::TranspositionTable;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,9 +41,6 @@ pub fn max_threads() -> i32 {
 }
 
 pub use crate::search::Limits;
-
-/// Stack size for search threads; the search recurses up to `MAX_PLY` deep.
-const SEARCH_STACK_SIZE: usize = 64 * 1024 * 1024;
 
 /// Typed snapshot of the UCI options the search reads, refreshed whenever an option
 /// changes (instead of looking options up by name in hot code).
@@ -88,20 +86,13 @@ pub struct Engine {
     /// Shared with the search thread(s); replaced (not mutated) on resize.
     tt: Arc<TranspositionTable>,
     control: Arc<SearchControl>,
-    /// Histories shared by the search threads.
-    shared: Arc<SharedHistories>,
-    /// Search state kept between searches; `None` means "build afresh and cleared at
-    /// the next `go`" (new game or new network, C++ `ThreadPool::clear`). While a
-    /// search runs, the search thread owns it and returns it when joined.
-    search_state: Option<Box<SearchState>>,
+    /// Search threads' state kept between searches; `None` means "build afresh and
+    /// cleared at the next `go`" (new game, new network or thread count, C++
+    /// `ThreadPool::set`/`clear`). While a search runs, the main search thread owns
+    /// it and returns it when joined.
+    search_state: Option<Box<SearchThreads>>,
     /// The running (or finished but not yet joined) search, if any.
-    search_thread: Option<JoinHandle<Box<SearchState>>>,
-}
-
-/// The persistent state of the (single) search thread.
-struct SearchState {
-    worker: Worker,
-    manager: SearchManager,
+    search_thread: Option<JoinHandle<Box<SearchThreads>>>,
 }
 
 impl Drop for Engine {
@@ -150,7 +141,6 @@ impl Engine {
             network: None,
             tt: Arc::new(TranspositionTable::new(16)),
             control: Arc::default(),
-            shared: Arc::new(SharedHistories::new(1)),
             search_state: None,
             search_thread: None,
         };
@@ -172,10 +162,22 @@ impl Engine {
         }
     }
 
-    /// The threads that will search (C++ `thread_allocation_information_as_string`).
-    /// Only one search thread exists so far, whatever the `Threads` option says.
+    /// The threads that will search (C++ `thread_allocation_information_as_string`;
+    /// threads are never bound to NUMA nodes here).
     pub fn thread_allocation_information(&self) -> String {
-        "Using 1 thread".to_string()
+        let n = self.settings.threads;
+        format!("Using {n} thread{}", if n > 1 { "s" } else { "" })
+    }
+
+    /// The processors available (C++ `numa_config_information_as_string`). The
+    /// machine is treated as a single NUMA node.
+    pub fn numa_config_information(&self) -> String {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if n > 1 {
+            format!("Available processors: 0-{}", n - 1)
+        } else {
+            "Available processors: 0".to_string()
+        }
     }
 
     /// Hash table occupation in per mille, counting entries up to `max_age` searches old.
@@ -310,6 +312,10 @@ impl Engine {
                     "Hash" => self.set_tt_size(self.settings.hash_mb as usize),
                     // C++ reports the new thread allocation.
                     "Threads" => {
+                        // New threads (built at the next `go`) and a cleared hash table.
+                        self.wait_for_search_finished();
+                        self.search_state = None;
+                        self.set_tt_size(self.settings.hash_mb as usize);
                         return Some(format!(
                             "info string {}",
                             self.thread_allocation_information()
@@ -382,14 +388,11 @@ impl Engine {
 
         let (network, _) = self.network.as_ref().expect("verify_network succeeded");
         let network = Arc::clone(network);
-        let mut state = self.search_state.take().unwrap_or_else(|| {
-            let mut worker = Worker::new(&network.network);
-            worker.clear(&self.shared, &network.network);
-            Box::new(SearchState {
-                worker,
-                manager: SearchManager::default(),
-            })
-        });
+        let threads = self.settings.threads as usize;
+        let mut state = self
+            .search_state
+            .take()
+            .unwrap_or_else(|| Box::new(SearchThreads::new(threads, &network.network)));
         state.manager.start();
 
         let job = SearchJob {
@@ -397,7 +400,6 @@ impl Engine {
             limits,
             root_moves,
             tt: Arc::clone(&self.tt),
-            shared: Arc::clone(&self.shared),
             network,
             settings: self.settings.clone(),
             control: Arc::clone(&self.control),
@@ -407,8 +409,7 @@ impl Engine {
             .name("search".into())
             .stack_size(SEARCH_STACK_SIZE)
             .spawn(move || {
-                let SearchState { worker, manager } = &mut *state;
-                search::start_searching(job, worker, manager);
+                search::start_searching(job, &mut state);
                 state
             })
             .expect("failed to spawn the search thread");

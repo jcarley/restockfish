@@ -14,7 +14,7 @@
 //!   history entries are relaxed atomics, updatable through those references.
 //! - `MovePicker::next_move` takes the position as an argument.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -223,13 +223,52 @@ impl Worker {
         }
     }
 
-    /// Resets histories and caches for a new game (C++ `Worker::clear`, including the
-    /// shared histories, which this single thread owns entirely).
-    pub fn clear(&mut self, shared: &SharedHistories, network: &Network) {
+    /// Resets this thread's histories and caches for a new game (C++
+    /// `Worker::clear`; the shared histories are cleared once, by [`SearchThreads`]).
+    pub fn clear(&mut self, network: &Network) {
         self.histories.clear();
-        shared.clear();
         self.caches.clear(&network.feature_transformer);
     }
+}
+
+/// Stack size for search threads; the search recurses up to `MAX_PLY` deep.
+pub const SEARCH_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+/// The persistent state of all search threads (C++ `ThreadPool` data): one
+/// [`Worker`] per thread (index 0 is the main thread), the main thread's
+/// [`SearchManager`], and the histories the threads share.
+pub struct SearchThreads {
+    pub workers: Vec<Worker>,
+    pub manager: SearchManager,
+    pub shared: SharedHistories,
+}
+
+impl SearchThreads {
+    /// `threads` workers, cleared for a new game (C++ `ThreadPool::set` + `clear`).
+    /// Shared histories are sized for the next power of two of the thread count.
+    pub fn new(threads: usize, network: &Network) -> SearchThreads {
+        let threads = threads.max(1);
+        let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::new(network)).collect();
+        let shared = SharedHistories::new(threads.next_power_of_two());
+        for w in &mut workers {
+            w.clear(network);
+        }
+        shared.clear();
+        SearchThreads {
+            workers,
+            manager: SearchManager::default(),
+            shared,
+        }
+    }
+}
+
+/// Counters of one search thread that the main thread reads while searching (C++
+/// `RelaxedAtomic` members of `Worker`).
+#[derive(Default)]
+struct ThreadCounters {
+    nodes: AtomicU64,
+    tb_hits: AtomicU64,
+    best_move_changes: AtomicU64,
 }
 
 /// State of the main search thread that persists between searches (C++
@@ -286,7 +325,6 @@ pub struct SearchJob {
     pub limits: Limits,
     pub root_moves: Vec<Move>,
     pub tt: Arc<TranspositionTable>,
-    pub shared: Arc<SharedHistories>,
     pub network: Arc<crate::nnue::network::LoadedNetwork>,
     pub settings: Settings,
     pub control: Arc<SearchControl>,
@@ -630,14 +668,17 @@ struct Searcher<'a> {
     reductions: &'a [i32; MAX_MOVES],
     acc_stack: &'a mut AccumulatorStack,
     caches: &'a mut AccumulatorCaches,
-    manager: &'a mut SearchManager,
+    /// The main thread's manager; `None` in helper threads.
+    manager: Option<&'a mut SearchManager>,
+    /// This thread's index (0 = main thread) and every thread's counters.
+    thread_idx: usize,
+    threads: &'a [ThreadCounters],
 
     // Per search.
     limits: Limits,
     root_moves: Vec<RootMove>,
+    /// This thread's node count (published to `threads[thread_idx].nodes`).
     nodes: u64,
-    tb_hits: u64,
-    best_move_changes: u64,
     sel_depth: i32,
     nmp_min_ply: i32,
     optimism: [Value; Color::NB],
@@ -666,10 +707,37 @@ impl<'a> Searcher<'a> {
         evaluate::evaluate(self.network, pos, self.acc_stack, self.caches, optimism)
     }
 
-    /// Time used so far: wall clock, or nodes in nodes-as-time mode.
+    fn is_main(&self) -> bool {
+        self.thread_idx == 0
+    }
+
+    fn mgr(&self) -> &SearchManager {
+        self.manager.as_deref().expect("main thread")
+    }
+
+    fn mgr_mut(&mut self) -> &mut SearchManager {
+        self.manager.as_deref_mut().expect("main thread")
+    }
+
+    /// Nodes searched by all threads (C++ `ThreadPool::nodes_searched`).
+    fn nodes_searched(&self) -> u64 {
+        self.threads
+            .iter()
+            .map(|t| t.nodes.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    fn tb_hits(&self) -> u64 {
+        self.threads
+            .iter()
+            .map(|t| t.tb_hits.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Time used so far (main thread): wall clock, or all threads' nodes in
+    /// nodes-as-time mode.
     fn elapsed(&self) -> i64 {
-        let nodes = self.nodes;
-        self.manager.tm.elapsed(|| nodes)
+        self.mgr().tm.elapsed(|| self.nodes_searched())
     }
 
     fn reduction(&self, improving: bool, d: Depth, mn: i32, delta: i32) -> i32 {
@@ -858,6 +926,9 @@ impl<'a> Searcher<'a> {
     fn do_move(&mut self, pos: &mut Position, mv: Move, gives_check: bool, ss: usize) {
         let capture = pos.capture_stage(mv);
         self.nodes += 1;
+        self.threads[self.thread_idx]
+            .nodes
+            .store(self.nodes, Ordering::Relaxed);
         let dirties = self.acc_stack.push();
         pos.do_move_dirty(mv, gives_check, dirties);
         let pc = dirties.dirty_piece.pc;
@@ -890,12 +961,12 @@ impl<'a> Searcher<'a> {
 
     /// Stops the search when out of time or nodes (C++ `SearchManager::check_time`).
     fn check_time(&mut self) {
-        self.manager.calls_cnt -= 1;
-        if self.manager.calls_cnt > 0 {
+        self.mgr_mut().calls_cnt -= 1;
+        if self.mgr_mut().calls_cnt > 0 {
             return;
         }
         // With a node limit, check at least every 0.1% of the nodes.
-        self.manager.calls_cnt = if self.limits.nodes != 0 {
+        self.mgr_mut().calls_cnt = if self.limits.nodes != 0 {
             512.min((self.limits.nodes / 1024) as i32)
         } else {
             512
@@ -909,9 +980,9 @@ impl<'a> Searcher<'a> {
         }
 
         if (self.limits.use_time_management()
-            && (elapsed > self.manager.tm.maximum() || self.manager.stop_on_ponderhit))
+            && (elapsed > self.mgr().tm.maximum() || self.mgr().stop_on_ponderhit))
             || (self.limits.movetime != 0 && elapsed >= self.limits.movetime)
-            || (self.limits.nodes != 0 && self.nodes >= self.limits.nodes)
+            || (self.limits.nodes != 0 && self.nodes_searched() >= self.limits.nodes)
         {
             self.control.stop();
         }
@@ -919,12 +990,14 @@ impl<'a> Searcher<'a> {
 
     // ---- output --------------------------------------------------------------
 
-    fn output_pv(&self, pos: &Position, depth: Depth) {
-        let nodes = self.nodes;
-        let multi_pv = (self.settings.multi_pv as usize).min(self.root_moves.len());
-        let tb_hits = self.tb_hits;
+    /// Sends the PV lines of `root_moves` (the main thread's, or the best thread's at
+    /// the end), with the node and TB-hit counts of all threads.
+    fn output_pv(&self, pos: &Position, root_moves: &[RootMove], depth: Depth) {
+        let nodes = self.nodes_searched();
+        let multi_pv = (self.settings.multi_pv as usize).min(root_moves.len());
+        let tb_hits = self.tb_hits();
 
-        for (i, rm) in self.root_moves.iter().enumerate().take(multi_pv) {
+        for (i, rm) in root_moves.iter().enumerate().take(multi_pv) {
             let use_previous_score = rm.score == -VALUE_INFINITE;
             if depth == 1 && use_previous_score && i > 0 {
                 continue;
@@ -966,7 +1039,7 @@ impl<'a> Searcher<'a> {
                 ""
             };
 
-            let time = self.manager.tm.elapsed_time().max(1);
+            let time = self.mgr().tm.elapsed_time().max(1);
             self.listener.on_update_full(&InfoFull {
                 depth: d,
                 sel_depth: rm.sel_depth,
@@ -1010,10 +1083,12 @@ impl<'a> Searcher<'a> {
         }
         self.pv_table = vec![PvMoves::new(); STACK_SIZE + 1];
 
-        if self.manager.best_previous_score == VALUE_INFINITE {
-            self.manager.iter_value = [VALUE_ZERO; 4];
-        } else {
-            self.manager.iter_value = [self.manager.best_previous_score; 4];
+        if let Some(m) = self.manager.as_deref_mut() {
+            m.iter_value = if m.best_previous_score == VALUE_INFINITE {
+                [VALUE_ZERO; 4]
+            } else {
+                [m.best_previous_score; 4]
+            };
         }
 
         let mut multi_pv = self.settings.multi_pv as usize;
@@ -1047,13 +1122,16 @@ impl<'a> Searcher<'a> {
 
         while self.root_depth + 1 < MAX_PLY
             && !self.control.stopped()
-            && !(self.limits.depth != 0 && self.root_depth >= self.limits.depth)
+            // Helper threads ignore the depth limit; they stop with the main thread.
+            && !(self.limits.depth != 0 && self.is_main() && self.root_depth >= self.limits.depth)
         {
             self.root_depth += 1;
 
             // Age out the PV variability metric; new iteration.
-            tot_best_move_changes /= 2.0;
-            uci_pv_sent = false;
+            if self.is_main() {
+                tot_best_move_changes /= 2.0;
+                uci_pv_sent = false;
+            }
 
             // Save the last iteration's scores before the first PV line is searched
             // and all the move scores except the (new) PV are set to -VALUE_INFINITE.
@@ -1094,7 +1172,9 @@ impl<'a> Searcher<'a> {
                 self.sel_depth = 0;
 
                 // Aspiration window around the average score (thread index 0).
-                let mut delta = 5 + self.root_moves[pv_idx].mean_squared_score.abs() / 10193;
+                let mut delta = 5
+                    + (self.thread_idx % 8) as i32
+                    + self.root_moves[pv_idx].mean_squared_score.abs() / 10193;
                 let avg = self.root_moves[pv_idx].average_score;
                 let mut alpha = (avg - delta).max(-VALUE_INFINITE);
                 let mut beta = (avg + delta).min(VALUE_INFINITE);
@@ -1124,18 +1204,21 @@ impl<'a> Searcher<'a> {
                     }
 
                     // Intermediate output on fail high/low, only above 10M nodes.
-                    if multi_pv == 1
+                    if self.is_main()
+                        && multi_pv == 1
                         && (best_value <= alpha || best_value >= beta)
                         && self.nodes > NODES_LIMIT_OUTPUT
                     {
-                        self.output_pv(pos, self.root_depth);
+                        self.output_pv(pos, &self.root_moves, self.root_depth);
                     }
 
                     if best_value <= alpha {
                         beta = alpha;
                         alpha = (best_value - delta).max(-VALUE_INFINITE);
                         failed_high_cnt = 0;
-                        self.manager.stop_on_ponderhit = false;
+                        if let Some(m) = self.manager.as_deref_mut() {
+                            m.stop_on_ponderhit = false;
+                        }
                     } else if best_value >= beta {
                         alpha = (beta - delta).max(alpha);
                         beta = (best_value + delta).min(VALUE_INFINITE);
@@ -1193,10 +1276,11 @@ impl<'a> Searcher<'a> {
                 // Sort the PV lines searched so far and update the GUI.
                 sort_root_moves(&mut self.root_moves[pv_first..pv_idx + 1]);
 
-                if !self.control.stopped()
+                if self.is_main()
+                    && !self.control.stopped()
                     && (pv_idx + 1 == multi_pv || self.nodes > NODES_LIMIT_OUTPUT)
                 {
-                    self.output_pv(pos, self.root_depth);
+                    self.output_pv(pos, &self.root_moves, self.root_depth);
                     uci_pv_sent = pv_idx + 1 == multi_pv;
                 }
 
@@ -1238,7 +1322,9 @@ impl<'a> Searcher<'a> {
                     rm.uci_score = last_best_move_score;
                     rm.pv = last_best_move_pv.clone();
                     rm.unset_inexact();
-                    uci_pv_sent = false;
+                    if self.is_main() {
+                        uci_pv_sent = false;
+                    }
                 } else if aborted_loss_search {
                     // For an aborted depth-1 search, the loss score is inexact.
                     self.root_moves[0].inexact_lower = true;
@@ -1255,26 +1341,31 @@ impl<'a> Searcher<'a> {
                 self.control.stop();
             }
 
+            if !self.is_main() {
+                continue;
+            }
+
             // With a strength handicap, pick a weaker move once the depth is reached.
             if skill.enabled() && skill.time_to_pick(self.root_depth) {
                 skill.pick_best(&self.root_moves, multi_pv);
             }
 
             // Use part of the time gained from a previously stable move.
-            tot_best_move_changes += self.best_move_changes as f64;
-            self.best_move_changes = 0;
+            for t in self.threads {
+                tot_best_move_changes += t.best_move_changes.swap(0, Ordering::Relaxed) as f64;
+            }
 
             // Time for another iteration? Can we stop now?
             if self.limits.use_time_management()
                 && !self.control.stopped()
-                && !self.manager.stop_on_ponderhit
+                && !self.mgr().stop_on_ponderhit
             {
                 let rm0 = &self.root_moves[0];
                 let nodes_effort = rm0.effort * 100000 / self.nodes.max(1);
 
                 let falling_eval = ((11.48
-                    + 2.30 * f64::from(self.manager.best_previous_average_score - best_value)
-                    + 1.1 * f64::from(self.manager.iter_value[iter_idx] - best_value))
+                    + 2.30 * f64::from(self.mgr().best_previous_average_score - best_value)
+                    + 1.1 * f64::from(self.mgr().iter_value[iter_idx] - best_value))
                     / 100.0)
                     .clamp(0.576, 1.728);
 
@@ -1289,14 +1380,15 @@ impl<'a> Searcher<'a> {
                 .clamp(0.629, 1.544);
 
                 let reduction =
-                    (1.468 + self.manager.previous_time_reduction) / (2.284 * time_reduction);
+                    (1.468 + self.mgr().previous_time_reduction) / (2.284 * time_reduction);
                 // One thread: threads.size() == 1.
-                let best_move_instability = 1.077 + 2.229 * tot_best_move_changes / 1.0;
+                let best_move_instability =
+                    1.077 + 2.229 * tot_best_move_changes / self.threads.len() as f64;
                 let high_best_move_effort =
                     interpolate_i64(nodes_effort as i64, 75800, 104510, 0.969, 0.714)
                         .clamp(0.693, 0.838);
 
-                let mut total_time = self.manager.tm.optimum() as f64
+                let mut total_time = self.mgr().tm.optimum() as f64
                     * falling_eval
                     * reduction
                     * best_move_instability
@@ -1310,13 +1402,13 @@ impl<'a> Searcher<'a> {
                 let elapsed_time = self.elapsed();
 
                 // Stop on exceeding total or maximum time, or when no better move can exist.
-                if elapsed_time as f64 > total_time.min(self.manager.tm.maximum() as f64)
+                if elapsed_time as f64 > total_time.min(self.mgr().tm.maximum() as f64)
                     || self.root_moves[multi_pv - 1].score >= mate_in(3)
                     || self.root_moves[0].score == mated_in(2)
                 {
                     // While pondering, keep going until "ponderhit" or "stop".
                     if self.control.pondering() {
-                        self.manager.stop_on_ponderhit = true;
+                        self.mgr_mut().stop_on_ponderhit = true;
                     } else {
                         self.control.stop();
                     }
@@ -1327,11 +1419,15 @@ impl<'a> Searcher<'a> {
                 }
             }
 
-            self.manager.iter_value[iter_idx] = best_value;
+            self.mgr_mut().iter_value[iter_idx] = best_value;
             iter_idx = (iter_idx + 1) & 3;
         }
 
-        self.manager.previous_time_reduction = time_reduction;
+        if !self.is_main() {
+            return false;
+        }
+
+        self.mgr_mut().previous_time_reduction = time_reduction;
 
         // With a strength handicap, swap the best PV line with the weaker one.
         if skill.enabled() {
@@ -1411,7 +1507,9 @@ impl<'a> Searcher<'a> {
                     == self.last_iteration_idx_pv.moves[(ply - 1) as usize]);
 
         // Check for the remaining time.
-        self.check_time();
+        if self.is_main() {
+            self.check_time();
+        }
 
         // selDepth counts from 1, ply from 0.
         if pv_node && self.sel_depth < ply + 1 {
@@ -1846,7 +1944,7 @@ impl<'a> Searcher<'a> {
             move_count += 1;
             self.stack[ss].move_count = move_count;
 
-            if root_node && self.nodes > NODES_LIMIT_OUTPUT {
+            if root_node && self.is_main() && self.nodes > NODES_LIMIT_OUTPUT {
                 self.listener.on_iter(&InfoIteration {
                     depth,
                     currmove: format_move(mv, pos.is_chess960()),
@@ -2226,7 +2324,9 @@ impl<'a> Searcher<'a> {
 
                     // Count best-move changes for time management (first PV line only).
                     if move_count > 1 && pv_idx == 0 {
-                        self.best_move_changes += 1;
+                        self.threads[self.thread_idx]
+                            .best_move_changes
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 } else {
                     // All other moves get the lowest score: the stable sort keeps their
@@ -2714,22 +2814,121 @@ impl<'a> Searcher<'a> {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Runs a search on the current thread and reports through the job's listener (C++
-/// `Worker::start_searching` for the main thread).
-pub fn start_searching(job: SearchJob, worker: &mut Worker, manager: &mut SearchManager) {
+/// What every search thread shares during one search.
+struct SearchContext<'a> {
+    tt: &'a TranspositionTable,
+    shared: &'a SharedHistories,
+    network: &'a Network,
+    control: &'a SearchControl,
+    settings: &'a Settings,
+    listener: &'a dyn SearchListener,
+    threads: &'a [ThreadCounters],
+}
+
+impl<'a> Searcher<'a> {
+    /// A searcher for thread `thread_idx` (C++ `start_thinking` resetting a worker).
+    fn new(
+        ctx: &SearchContext<'a>,
+        thread_idx: usize,
+        worker: &'a mut Worker,
+        manager: Option<&'a mut SearchManager>,
+        limits: Limits,
+        root_moves: Vec<RootMove>,
+    ) -> Searcher<'a> {
+        let Worker {
+            histories,
+            acc_stack,
+            caches,
+            reductions,
+        } = worker;
+        acc_stack.reset();
+        Searcher {
+            hist: histories,
+            shared: ctx.shared,
+            tt: ctx.tt,
+            network: ctx.network,
+            control: ctx.control,
+            settings: ctx.settings,
+            listener: ctx.listener,
+            reductions,
+            acc_stack,
+            caches,
+            manager,
+            thread_idx,
+            threads: ctx.threads,
+            limits,
+            root_moves,
+            nodes: 0,
+            sel_depth: 0,
+            nmp_min_ply: 0,
+            optimism: [VALUE_ZERO; Color::NB],
+            root_depth: 0,
+            root_delta: 0,
+            pv_idx: 0,
+            pv_last: 0,
+            last_iteration_idx_pv: PvMoves::new(),
+            stack: Vec::new(),
+            pv_table: Vec::new(),
+        }
+    }
+}
+
+/// Picks the thread whose best move to play (C++ `ThreadPool::get_best_thread`):
+/// votes weighted by score, preferring decisive scores (the shortest mate) and, on
+/// equal votes, the longer PV. `results[i]` are thread `i`'s sorted root moves.
+fn best_thread(results: &[&[RootMove]]) -> usize {
+    let min_score = results.iter().map(|rms| rms[0].score).min().unwrap();
+    let vote = |m: Move| -> i64 {
+        results
+            .iter()
+            .filter(|rms| rms[0].pv[0] == m)
+            .map(|rms| i64::from(rms[0].score - min_score + 14))
+            .sum()
+    };
+    let decisive =
+        |rm: &RootMove| rm.score != -VALUE_INFINITE && is_decisive(rm.score) && !rm.is_inexact();
+
+    let mut best = 0;
+    for (i, rms) in results.iter().enumerate() {
+        let best_move = &results[best][0];
+        let new_move = &rms[0];
+        let (best_vote, new_vote) = (vote(best_move.pv[0]), vote(new_move.pv[0]));
+
+        if decisive(best_move) {
+            // Make sure to pick the shortest mate / TB conversion.
+            if decisive(new_move) && new_move.score.abs() > best_move.score.abs() {
+                best = i;
+            }
+        } else if decisive(new_move)
+            || (!is_loss(new_move.score)
+                && (new_vote > best_vote
+                    || (new_vote == best_vote && new_move.pv.len() > best_move.pv.len())))
+        {
+            best = i;
+        }
+    }
+    best
+}
+
+/// Runs a search with all threads of `state` and reports through the job's
+/// listener (C++ `Worker::start_searching` of the main thread, which starts and
+/// waits for the helpers). Called on the main search thread.
+pub fn start_searching(job: SearchJob, state: &mut SearchThreads) {
     let SearchJob {
         mut pos,
         mut limits,
         root_moves,
         tt,
-        shared,
         network,
         settings,
         control,
         listener,
     } = job;
-
-    worker.acc_stack.reset();
+    let SearchThreads {
+        workers,
+        manager,
+        shared,
+    } = state;
 
     let us = pos.side_to_move();
     let game_ply = pos.game_ply();
@@ -2754,69 +2953,163 @@ pub fn start_searching(job: SearchJob, worker: &mut Worker, manager: &mut Search
         return;
     }
 
-    let mut s = Searcher {
-        hist: &worker.histories,
-        shared: &shared,
+    let counters: Vec<ThreadCounters> = workers.iter().map(|_| ThreadCounters::default()).collect();
+    let ctx = SearchContext {
         tt: &tt,
+        shared,
         network: &network.network,
         control: &control,
         settings: &settings,
         listener: &*listener,
-        reductions: &worker.reductions,
-        acc_stack: &mut worker.acc_stack,
-        caches: &mut worker.caches,
-        manager,
-        limits,
-        root_moves: root_moves.into_iter().map(RootMove::new).collect(),
-        nodes: 0,
-        tb_hits: 0,
-        best_move_changes: 0,
-        sel_depth: 0,
-        nmp_min_ply: 0,
-        optimism: [VALUE_ZERO; Color::NB],
-        root_depth: 0,
-        root_delta: 0,
-        pv_idx: 0,
-        pv_last: 0,
-        last_iteration_idx_pv: PvMoves::new(),
-        stack: Vec::new(),
-        pv_table: Vec::new(),
+        threads: &counters,
     };
+    let root_moves: Vec<RootMove> = root_moves.into_iter().map(RootMove::new).collect();
+    let (main_worker, helper_workers) = workers.split_first_mut().expect("at least one worker");
 
-    let mut uci_pv_sent = s.iterative_deepening(&mut pos);
+    std::thread::scope(|scope| {
+        // The main thread starts the helpers, then searches itself.
+        let helpers: Vec<_> = helper_workers
+            .iter_mut()
+            .enumerate()
+            .map(|(i, worker)| {
+                let (ctx, mut pos) = (&ctx, pos.clone());
+                let (limits, root_moves) = (limits.clone(), root_moves.clone());
+                std::thread::Builder::new()
+                    .name(format!("search {}", i + 1))
+                    .stack_size(SEARCH_STACK_SIZE)
+                    .spawn_scoped(scope, move || {
+                        let mut s = Searcher::new(ctx, i + 1, worker, None, limits, root_moves);
+                        s.iterative_deepening(&mut pos);
+                        (s.root_moves, s.root_depth)
+                    })
+                    .expect("failed to spawn a search thread")
+            })
+            .collect();
 
-    // At the depth limit, a ponder or infinite search must still wait for "stop" or
-    // "ponderhit" before reporting.
-    control.wait_while_pondering_or_infinite(s.limits.infinite);
+        let mut s = Searcher::new(&ctx, 0, main_worker, Some(manager), limits, root_moves);
+        let mut uci_pv_sent = s.iterative_deepening(&mut pos);
 
-    // Stop (also raising the flag if "ponderhit" just cleared pondering).
-    control.stop();
+        // At the depth limit, a ponder or infinite search must still wait for "stop"
+        // or "ponderhit" before reporting.
+        control.wait_while_pondering_or_infinite(s.limits.infinite);
 
-    // In nodes-as-time mode, spend the searched nodes.
-    if s.limits.npmsec != 0 {
-        let spent = s.nodes as i64 - s.limits.inc[us.index()];
-        s.manager.tm.advance_nodes_time(spent);
+        // Stop the helpers (also raising the flag if "ponderhit" just cleared
+        // pondering), then wait for them.
+        control.stop();
+        let mut helper_results: Vec<(Vec<RootMove>, Depth)> = helpers
+            .into_iter()
+            .map(|h| h.join().expect("search thread panicked"))
+            .collect();
+
+        // In nodes-as-time mode, spend the searched nodes.
+        if s.limits.npmsec != 0 {
+            let spent = s.nodes_searched() as i64 - s.limits.inc[us.index()];
+            s.mgr_mut().tm.advance_nodes_time(spent);
+        }
+
+        let skill = Skill::new(
+            settings.skill_level,
+            if settings.limit_strength {
+                settings.elo
+            } else {
+                0
+            },
+        );
+        let best = if s.limits.depth == 0 && !skill.enabled() {
+            let mut all: Vec<&[RootMove]> = vec![&s.root_moves];
+            all.extend(helper_results.iter().map(|(rms, _)| rms.as_slice()));
+            best_thread(&all)
+        } else {
+            0
+        };
+
+        // The best thread's root moves and depth (moved out of the searcher).
+        let (mut best_moves, best_depth) = if best == 0 {
+            (std::mem::take(&mut s.root_moves), s.root_depth)
+        } else {
+            std::mem::take(&mut helper_results[best - 1])
+        };
+
+        let m = s.mgr_mut();
+        m.best_previous_score = best_moves[0].score;
+        m.best_previous_average_score = best_moves[0].average_score;
+
+        if best_moves[0].pv.len() == 1 && best_moves[0].extract_ponder_from_tt(&tt, &mut pos) {
+            uci_pv_sent = false;
+        }
+
+        // Send the PV if it changed since the last output, or came from a helper.
+        if !uci_pv_sent || best != 0 {
+            s.output_pv(&pos, &best_moves, best_depth);
+        }
+
+        let rm0 = &best_moves[0];
+        let ponder = if rm0.pv.len() > 1 {
+            format_move(rm0.pv[1], pos.is_chess960())
+        } else {
+            String::new()
+        };
+        let bestmove = format_move(rm0.pv[0], pos.is_chess960());
+        listener.on_bestmove(&bestmove, &ponder);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rm(m: Move, score: Value, pv_len: usize) -> RootMove {
+        let mut r = RootMove::new(m);
+        r.score = score;
+        r.pv.resize(pv_len, Move::NONE);
+        r
     }
 
-    // With one thread, the best thread is this one.
-    s.manager.best_previous_score = s.root_moves[0].score;
-    s.manager.best_previous_average_score = s.root_moves[0].average_score;
+    #[test]
+    fn best_thread_votes_like_stockfish() {
+        let a = Move::new(Square::E2, Square::E4);
+        let b = Move::new(Square::D2, Square::D4);
 
-    if s.root_moves[0].pv.len() == 1 && s.root_moves[0].extract_ponder_from_tt(&tt, &mut pos) {
-        uci_pv_sent = false;
+        // Votes: a = 0 + 14, b = (20 + 14) + (10 + 14): b wins, and of the threads
+        // playing b the one with the longer PV.
+        let t0 = [rm(a, 10, 3)];
+        let t1 = [rm(b, 30, 3)];
+        let t2 = [rm(b, 20, 5)];
+        assert_eq!(best_thread(&[&t0, &t1, &t2]), 2);
+        assert_eq!(best_thread(&[&t0]), 0);
+
+        // An exact mate beats any vote; a shorter mate beats a longer one.
+        let mate5 = [rm(a, mate_in(5), 2)];
+        let mate3 = [rm(b, mate_in(3), 2)];
+        assert_eq!(best_thread(&[&t1, &t2, &mate5]), 2);
+        assert_eq!(best_thread(&[&mate5, &mate3, &t1]), 1);
+
+        // An inexact (aborted) mate score isn't decisive: an exact longer mate wins.
+        let mut inexact = rm(a, mate_in(3), 2);
+        inexact.inexact_lower = true;
+        let mate9 = [rm(b, mate_in(9), 2)];
+        assert_eq!(best_thread(&[&[inexact], &mate9]), 1);
+
+        // A proven (exact) loss is decisive, so it is trusted over a draw score; an
+        // inexact one is not.
+        let lost = [rm(b, mated_in(10), 9)];
+        let draw = [rm(a, 0, 2)];
+        assert_eq!(best_thread(&[&draw, &lost]), 1);
+        let mut inexact_lost = rm(b, mated_in(10), 9);
+        inexact_lost.inexact_upper = true;
+        assert_eq!(best_thread(&[&draw, &[inexact_lost]]), 0);
     }
 
-    // Send the PV if it changed since the last output.
-    if !uci_pv_sent {
-        s.output_pv(&pos, s.root_depth);
+    #[test]
+    fn value_tt_round_trip_and_rule50_downgrade() {
+        for v in [0, 123, -456, mate_in(7), mated_in(9)] {
+            assert_eq!(value_from_tt(value_to_tt(v, 5), 5, 0), v);
+        }
+        // A mate in 7 plies that the 50-move rule could prevent is downgraded.
+        assert_eq!(
+            value_from_tt(value_to_tt(mate_in(7), 0), 0, 95),
+            VALUE_TB_WIN_IN_MAX_PLY - 1
+        );
+        assert_eq!(value_from_tt(VALUE_NONE, 3, 0), VALUE_NONE);
     }
-
-    let rm0 = &s.root_moves[0];
-    let ponder = if rm0.pv.len() > 1 {
-        format_move(rm0.pv[1], pos.is_chess960())
-    } else {
-        String::new()
-    };
-    let bestmove = format_move(rm0.pv[0], pos.is_chess960());
-    listener.on_bestmove(&bestmove, &ponder);
 }

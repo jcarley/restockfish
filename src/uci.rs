@@ -327,6 +327,8 @@ impl UciEngine {
             }
             "go" => {
                 // Sent after `go` for old GUIs and python-chess.
+                let numa = self.engine.numa_config_information();
+                self.info_string(&numa);
                 let threads = self.engine.thread_allocation_information();
                 self.info_string(&threads);
                 self.go(rest)
@@ -761,11 +763,16 @@ mod tests {
             return;
         }
         let (out, _) = run_script("go perft 1\n");
-        assert!(out.starts_with(
-            "info string Using 1 thread\n\
-             info string NNUE evaluation using nn-1a298aa575a0.nnue (109MiB, (86896, 1024, 32, 32, 1))\n\
-             info string Network replica 1: Local memory.\n"
-        ));
+        let processors = Engine::new().numa_config_information();
+        assert!(
+            out.starts_with(&format!(
+                "info string {processors}\n\
+                 info string Using 1 thread\n\
+                 info string NNUE evaluation using nn-1a298aa575a0.nnue (109MiB, (86896, 1024, 32, 32, 1))\n\
+                 info string Network replica 1: Local memory.\n"
+            )),
+            "{out}"
+        );
     }
 
     #[test]

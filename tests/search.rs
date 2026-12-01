@@ -94,3 +94,26 @@ fn bench_signature_matches_stockfish() {
     assert!(stderr.contains("\nNodes searched  : 108256\n"), "{stderr}");
     assert_eq!(stdout.matches("\nbestmove ").count(), 51);
 }
+
+#[test]
+fn multithreaded_bench_completes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join("nn-1a298aa575a0.nnue").exists() {
+        eprintln!("skipping: network file not found");
+        return;
+    }
+    // Helper threads ignore the depth limit and must stop with the main thread.
+    let out = Command::new(env!("CARGO_BIN_EXE_restockfish"))
+        .current_dir(root)
+        .args(["bench", "16", "3", "5"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stdout.starts_with(
+        "Stockfish 19 by the Stockfish developers (see AUTHORS file)\ninfo string Using 3 threads\n"
+    ));
+    assert_eq!(stdout.matches("\nbestmove ").count(), 51);
+    assert!(stderr.contains("\nPosition: 51/51 ("), "{stderr}");
+}
