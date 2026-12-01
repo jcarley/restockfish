@@ -22,7 +22,8 @@ use crate::nnue::network::{LoadedNetwork, Network, load_file};
 use crate::notation;
 use crate::perft::divide;
 use crate::position::{Position, PositionSetError};
-use crate::types::{Depth, MAX_MOVES, Move};
+use crate::syzygy::{ProbeState, Tablebases};
+use crate::types::{CastlingRights, Depth, MAX_MOVES, Move};
 use crate::ucioption::{OptionsMap, SetOutcome, UciOption};
 
 /// Maximum `Hash` size in MiB (64-bit builds).
@@ -93,6 +94,9 @@ pub struct Engine {
     search_state: Option<Box<SearchThreads>>,
     /// The running (or finished but not yet joined) search, if any.
     search_thread: Option<JoinHandle<Box<SearchThreads>>>,
+    /// The Syzygy tables found on `SyzygyPath`; replaced (not mutated) when it
+    /// changes or on a new game.
+    tablebases: Arc<Tablebases>,
 }
 
 impl Drop for Engine {
@@ -141,6 +145,7 @@ impl Engine {
             network: None,
             tt: Arc::new(TranspositionTable::new(16)),
             control: Arc::default(),
+            tablebases: Arc::new(Tablebases::empty()),
             search_state: None,
             search_thread: None,
         };
@@ -334,7 +339,8 @@ impl Engine {
                             self.thread_allocation_information()
                         ));
                     }
-                    "Clear Hash" => self.search_clear(),
+                    "Clear Hash" => return self.search_clear(),
+                    "SyzygyPath" => return self.init_tablebases(),
                     _ => {}
                 }
                 None
@@ -448,10 +454,44 @@ impl Engine {
 
     /// `ucinewgame` / `Clear Hash`: waits for the search, then clears the
     /// transposition table, histories, caches and time-management state.
-    pub fn search_clear(&mut self) {
+    ///
+    /// Like C++, this also reloads the tablebases (releasing their mapped files),
+    /// which reports the tables found again; that line is returned.
+    pub fn search_clear(&mut self) -> Option<String> {
         self.wait_for_search_finished();
         self.tt.clear();
         self.search_state = None;
+        self.init_tablebases()
+    }
+
+    /// Finds the tablebases on `SyzygyPath` (C++ `Tablebases::init`). Returns the
+    /// `info string` with the tables found, if a path is set.
+    fn init_tablebases(&mut self) -> Option<String> {
+        self.wait_for_search_finished();
+        let path = self.options.get("SyzygyPath").as_str().to_string();
+        let (tablebases, info) = Tablebases::init(&path);
+        self.tablebases = Arc::new(tablebases);
+        info
+    }
+
+    /// The tablebase lines of the `d` command: the WDL and DTZ probe results (and
+    /// probe states) of the current position, when tables cover it.
+    pub fn tablebase_lines(&self) -> Option<String> {
+        let tb = &self.tablebases;
+        if tb.max_cardinality < self.pos.pieces().count() as i32
+            || self.pos.can_castle(CastlingRights::ANY)
+        {
+            return None;
+        }
+        // Like C++, probe a fresh copy of the position (no move history).
+        let mut p = Position::from_fen(&self.pos.fen(), self.pos.is_chess960()).ok()?;
+        let (mut s1, mut s2) = (ProbeState::Ok, ProbeState::Ok);
+        let wdl = tb.probe_wdl(&mut p, &mut s1);
+        let dtz = tb.probe_dtz(&mut p, &mut s2);
+        Some(format!(
+            "Tablebases WDL: {:>4} ({})\nTablebases DTZ: {dtz:>4} ({})",
+            wdl as i32, s1 as i32, s2 as i32
+        ))
     }
 }
 

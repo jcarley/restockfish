@@ -715,9 +715,15 @@ impl Position {
     }
 
     fn compute_material_key(&self) -> Key {
+        Self::material_key_of(&self.piece_count)
+    }
+
+    /// The material key of a position with these piece counts (indexed by `Piece`).
+    /// The tablebases use it to find the table for a material combination.
+    pub(crate) fn material_key_of(piece_count: &[i32; Piece::NB]) -> Key {
         let mut k = 0;
         for pc in PIECES {
-            for cnt in 0..self.piece_count[pc.index()] as usize {
+            for cnt in 0..piece_count[pc.index()] as usize {
                 k ^= zobrist().psq[pc.index()][8 + cnt];
             }
         }

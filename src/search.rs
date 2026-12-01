@@ -428,9 +428,10 @@ struct Stack {
     reduction: i32,
 }
 
-/// A move at the root, with its score history and PV (C++ `RootMove`).
+/// A move at the root, with its score history and PV (C++ `RootMove`). The
+/// tablebase ranking sets `tb_rank` and `tb_score`.
 #[derive(Clone)]
-struct RootMove {
+pub(crate) struct RootMove {
     effort: u64,
     score: Value,
     previous_score: Value,
@@ -442,13 +443,17 @@ struct RootMove {
     inexact_upper: bool,
     previous_score_exact: bool,
     sel_depth: i32,
-    tb_rank: i32,
-    pv: Vec<Move>,
+    pub(crate) tb_rank: i32,
+    /// The score shown when the root is in the tablebases (C++ leaves it unset
+    /// otherwise).
+    #[allow(dead_code)] // Read by the search's output (next stage).
+    pub(crate) tb_score: Value,
+    pub(crate) pv: Vec<Move>,
     previous_pv: Vec<Move>,
 }
 
 impl RootMove {
-    fn new(m: Move) -> RootMove {
+    pub(crate) fn new(m: Move) -> RootMove {
         RootMove {
             effort: 0,
             score: -VALUE_INFINITE,
@@ -461,6 +466,7 @@ impl RootMove {
             previous_score_exact: false,
             sel_depth: 0,
             tb_rank: 0,
+            tb_score: 0,
             pv: vec![m],
             previous_pv: Vec::new(),
         }

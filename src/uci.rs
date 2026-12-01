@@ -400,7 +400,7 @@ impl UciEngine {
             }
             "position" => self.position(rest),
             "ucinewgame" => {
-                self.engine.search_clear();
+                self.search_clear();
                 Ok(())
             }
             "isready" => {
@@ -409,7 +409,10 @@ impl UciEngine {
             }
             "flip" => self.engine.flip().map_err(|e| e.0.into()),
             "d" => {
-                let board = self.engine.position().to_string();
+                let mut board = self.engine.position().to_string();
+                if let Some(tb) = self.engine.tablebase_lines() {
+                    board = format!("{board}\n{tb}");
+                }
                 self.line(&board);
                 Ok(())
             }
@@ -468,6 +471,14 @@ impl UciEngine {
             Err(Failure::Terminate)
         } else {
             Ok(())
+        }
+    }
+
+    /// `ucinewgame`: clears the search state; prints the tablebase report that
+    /// reloading the tablebases produces, as C++ does.
+    fn search_clear(&mut self) {
+        if let Some(info) = self.engine.search_clear() {
+            self.line(&info);
         }
     }
 
@@ -554,7 +565,7 @@ impl UciEngine {
                 "setoption" => self.setoption(rest),
                 "position" => self.position(rest)?,
                 "ucinewgame" => {
-                    self.engine.search_clear(); // may take a while
+                    self.search_clear(); // may take a while
                     start = Instant::now();
                 }
                 _ => {}
@@ -616,7 +627,7 @@ impl UciEngine {
                     self.run_silently(rest, &listener)?;
                 }
                 "position" => self.position(rest)?,
-                "ucinewgame" => self.engine.search_clear(),
+                "ucinewgame" => self.search_clear(),
                 _ => {}
             }
             if cnt > NUM_WARMUP_POSITIONS {
@@ -630,7 +641,7 @@ impl UciEngine {
         let (mut max_hashfull, mut total_hashfull) = ([0; 2], [0; 2]);
         let mut readings = 0;
 
-        self.engine.search_clear();
+        self.search_clear();
         listener.reset();
         cnt = 1;
         for cmd in &setup.commands {
@@ -648,7 +659,7 @@ impl UciEngine {
                     }
                 }
                 "position" => self.position(rest)?,
-                "ucinewgame" => self.engine.search_clear(),
+                "ucinewgame" => self.search_clear(),
                 _ => {}
             }
         }

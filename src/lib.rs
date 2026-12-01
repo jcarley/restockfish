@@ -21,6 +21,7 @@ pub mod perft;
 pub mod position;
 pub mod score;
 pub mod search;
+pub mod syzygy;
 pub mod timeman;
 pub mod tt;
 pub mod types;
