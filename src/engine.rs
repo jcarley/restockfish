@@ -9,7 +9,10 @@
 
 use crate::evaluate;
 use crate::movegen::{GenType, MoveList};
-use crate::nnue::network::Network;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::nnue::network::{LoadedNetwork, Network, load_file};
 use crate::notation;
 use crate::perft::divide;
 use crate::position::{Position, PositionSetError};
@@ -59,7 +62,7 @@ pub struct Engine {
     pos: Position,
     options: OptionsMap,
     /// The loaded NNUE network and the `EvalFile` value it was loaded for.
-    network: Option<(Network, String)>,
+    network: Option<(Arc<LoadedNetwork>, String)>,
 }
 
 impl Default for Engine {
@@ -94,49 +97,62 @@ impl Engine {
         options.add("SyzygyProbeLimit", UciOption::spin(7, 0, 7));
         options.add("EvalFile", UciOption::string(EVAL_FILE_DEFAULT_NAME));
 
-        Engine {
+        let mut engine = Engine {
             pos: Position::startpos(),
             options,
             network: None,
-        }
+        };
+        // C++ loads the default (embedded) network at startup; here it's read from the
+        // current or binary directory if present. Loading is shared process-wide.
+        engine.load_network(EVAL_FILE_DEFAULT_NAME);
+        engine
     }
 
-    /// Makes sure the network named by `EvalFile` is loaded, looking in the current
-    /// directory and then the binary's directory (C++ `Network::load` + `verify`).
-    /// Returns the lines to report as `info string`: the network summary on success,
-    /// or C++'s ERROR block on failure, after which the engine must exit.
-    pub fn verify_network(&mut self) -> Result<Vec<String>, Vec<String>> {
+    /// The `EvalFile` setting, or the default network name if it's empty.
+    fn eval_file(&self) -> String {
         let name = self.options.get("EvalFile").as_str();
-        let name = if name.is_empty() {
+        if name.is_empty() {
             EVAL_FILE_DEFAULT_NAME.to_string()
         } else {
             name.to_string()
-        };
+        }
+    }
 
+    /// Loads network `name` unless it's already the loaded one, looking in the current
+    /// directory and then the binary's directory (C++ `Network::load`). On failure the
+    /// previously loaded network, if any, stays loaded.
+    fn load_network(&mut self, name: &str) {
         if self
             .network
             .as_ref()
-            .is_none_or(|(_, loaded)| *loaded != name)
+            .is_some_and(|(_, loaded)| loaded == name)
         {
-            let binary_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            let candidates = std::iter::once(std::path::PathBuf::from(&name))
-                .chain(binary_dir.map(|d| d.join(&name)));
-            for path in candidates {
-                let parsed = std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| Network::from_bytes(&bytes));
-                if let Some((net, _description)) = parsed {
-                    self.network = Some((net, name.clone()));
-                    break;
-                }
-            }
+            return;
         }
+        let binary_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let candidates =
+            std::iter::once(PathBuf::from(name)).chain(binary_dir.map(|d| d.join(name)));
+        if let Some(net) = candidates.into_iter().find_map(|path| load_file(&path)) {
+            self.network = Some((net, name.to_string()));
+        }
+    }
+
+    /// Makes sure the network named by `EvalFile` is loaded (C++ `verify_network`).
+    /// Returns the lines to report as `info string`: the network summary on success,
+    /// or C++'s ERROR block on failure, after which the engine must exit.
+    pub fn verify_network(&mut self) -> Result<Vec<String>, Vec<String>> {
+        let name = self.eval_file();
+        self.load_network(&name);
 
         match &self.network {
             Some((net, loaded)) if *loaded == name => Ok(vec![
-                format!("NNUE evaluation using {name} ({}MiB, {})", net.size_mib(), Network::architecture_string()),
+                format!(
+                    "NNUE evaluation using {name} ({}MiB, {})",
+                    net.network.size_mib(),
+                    Network::architecture_string()
+                ),
                 "Network replica 1: Local memory.".to_string(),
             ]),
             _ => Err(vec![
@@ -149,13 +165,39 @@ impl Engine {
         }
     }
 
+    /// Writes the loaded network to `filename` (C++ `Network::save` via `export_net`).
+    /// Without a filename, only the default network may be saved, under its own name.
+    /// Returns the message to print.
+    pub fn export_network(&mut self, filename: Option<&str>) -> String {
+        // C++ has the default network loaded from startup; here it's loaded lazily.
+        let name = self.eval_file();
+        self.load_network(&name);
+
+        let Some((net, loaded)) = &self.network else {
+            return "Failed to export a net. No network file is currently loaded. \
+                    Please load a network file first."
+                .to_string();
+        };
+        if filename.is_none() && loaded != EVAL_FILE_DEFAULT_NAME {
+            return "Failed to export a net. A non-embedded net can only be saved if the \
+                    filename is specified"
+                .to_string();
+        }
+
+        let path = filename.unwrap_or(EVAL_FILE_DEFAULT_NAME);
+        match std::fs::write(path, net.network.to_bytes(&net.description)) {
+            Ok(()) => format!("Network saved successfully to {path}"),
+            Err(_) => "Failed to export a net".to_string(),
+        }
+    }
+
     /// The `eval` trace for the current position (set up afresh from its FEN, like
     /// C++). Call [`Engine::verify_network`] first.
     pub fn trace_eval(&self) -> String {
         let (network, _) = self.network.as_ref().expect("verify_network succeeded");
         let pos = Position::from_fen(&self.pos.fen(), self.chess960())
             .expect("current position is valid");
-        evaluate::trace(&pos, network)
+        evaluate::trace(&pos, &network.network)
     }
 
     pub fn options(&self) -> &OptionsMap {
@@ -173,9 +215,16 @@ impl Engine {
     pub fn setoption(&mut self, args: &str) -> Option<String> {
         match self.options.setoption(args) {
             SetOutcome::NoSuchOption(name) => Some(format!("No such option: {name}")),
-            // Side effects for Threads, Hash, Clear Hash, SyzygyPath, EvalFile, NumaPolicy
-            // and Debug Log File arrive with their subsystems.
-            SetOutcome::Changed(_) | SetOutcome::Rejected => None,
+            SetOutcome::Changed(name) => {
+                // Other side effects (Threads, Hash, Clear Hash, SyzygyPath, NumaPolicy,
+                // Debug Log File) arrive with their subsystems.
+                if name == "EvalFile" {
+                    let file = self.eval_file();
+                    self.load_network(&file);
+                }
+                None
+            }
+            SetOutcome::Rejected => None,
         }
     }
 

@@ -19,6 +19,39 @@ use super::feature_transformer::{
 use crate::position::Position;
 use crate::types::{Color, PieceType, Value};
 
+/// A network loaded from a file, with the description from its header.
+pub struct LoadedNetwork {
+    pub network: Network,
+    pub description: Vec<u8>,
+}
+
+/// Loads and parses a network file, sharing the result process-wide: a file that is
+/// unchanged on disk (same path, size and modification time) is parsed only once.
+/// Returns `None` if the file can't be read or isn't a valid network.
+pub fn load_file(path: &std::path::Path) -> Option<std::sync::Arc<LoadedNetwork>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Arc<LoadedNetwork>>>> = OnceLock::new();
+
+    let meta = std::fs::metadata(path).ok()?;
+    let key = (path.canonicalize().ok()?, meta.len(), meta.modified().ok());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(net) = cache.lock().unwrap().get(&key) {
+        return Some(Arc::clone(net));
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    let (network, description) = Network::from_bytes(&bytes)?;
+    let loaded = Arc::new(LoadedNetwork {
+        network,
+        description,
+    });
+    cache.lock().unwrap().insert(key, Arc::clone(&loaded));
+    Some(loaded)
+}
+
 /// Default network file name: `nn-` + the first 12 hex digits of its SHA-256.
 pub const EVAL_FILE_DEFAULT_NAME: &str = "nn-1a298aa575a0.nnue";
 

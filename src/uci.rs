@@ -88,6 +88,20 @@ pub fn parse_limits(args: &str) -> Result<Limits, String> {
     Ok(limits)
 }
 
+/// Why a command failed.
+enum Failure {
+    /// C++ `terminate_on_critical_error`: reported as `CRITICAL ERROR`, then exit 1.
+    Critical(String),
+    /// Already reported (e.g. the network ERROR block); just exit 1.
+    Terminate,
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Failure {
+        Failure::Critical(reason)
+    }
+}
+
 /// Whether the command loop should keep going after a command.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -191,7 +205,7 @@ impl<W: Write> UciEngine<W> {
                 self.line("readyok");
                 Ok(())
             }
-            "flip" => self.engine.flip().map_err(|e| e.0),
+            "flip" => self.engine.flip().map_err(|e| e.0.into()),
             "d" => {
                 let board = self.engine.position().to_string();
                 self.line(&board);
@@ -201,21 +215,16 @@ impl<W: Write> UciEngine<W> {
                 self.line(&compiler_info());
                 Ok(())
             }
-            "eval" => {
-                let report = self.engine.verify_network();
-                let failed = report.is_err();
-                for line in report.unwrap_or_else(|e| e) {
-                    self.info_string(&line);
-                }
-                if failed {
-                    let _ = self.out.flush();
-                    return Flow::Exit(1);
-                }
+            "eval" => self.verify_network().map(|()| {
                 let trace = self.engine.trace_eval();
                 self.line(&format!("\n{trace}"));
+            }),
+            "export_net" => {
+                let message = self.engine.export_network(rest.split_whitespace().next());
+                self.line(&message);
                 Ok(())
             }
-            "bench" | "speedtest" | "export_net" => {
+            "bench" | "speedtest" => {
                 self.info_string(&format!("{token} is not implemented yet"));
                 Ok(())
             }
@@ -234,21 +243,39 @@ impl<W: Write> UciEngine<W> {
 
         let flow = match result {
             Ok(()) => Flow::Continue,
-            Err(reason) => {
+            Err(Failure::Critical(reason)) => {
                 // Unrecoverable (C++ terminate_on_critical_error); the process exits.
                 self.line(&format!(
                     "info string CRITICAL ERROR: Command `{cmd}` failed. Reason: {reason}\n"
                 ));
                 Flow::Exit(1)
             }
+            Err(Failure::Terminate) => Flow::Exit(1),
         };
         let _ = self.out.flush();
         flow
     }
 
-    fn go(&mut self, args: &str) -> Result<(), String> {
+    /// Loads/checks the network, reporting it as C++ `verify_network` does. Without a
+    /// usable network the engine must terminate.
+    fn verify_network(&mut self) -> Result<(), Failure> {
+        let report = self.engine.verify_network();
+        let failed = report.is_err();
+        for line in report.unwrap_or_else(|e| e) {
+            self.info_string(&line);
+        }
+        if failed {
+            Err(Failure::Terminate)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn go(&mut self, args: &str) -> Result<(), Failure> {
         let limits =
             parse_limits(args).map_err(|token| format!("Invalid argument for '{token}'"))?;
+        // Like C++, perft and search both require the network.
+        self.verify_network()?;
 
         if limits.perft != 0 {
             let per_move = self.engine.perft(limits.perft).map_err(|e| e.0)?;
@@ -268,7 +295,7 @@ impl<W: Write> UciEngine<W> {
     }
 
     /// `position (startpos | fen <fen>) [moves <m1> <m2> ...]`
-    fn position(&mut self, args: &str) -> Result<(), String> {
+    fn position(&mut self, args: &str) -> Result<(), Failure> {
         let mut tokens = args.split_whitespace();
         let fen = match tokens.next() {
             Some("startpos") => {
@@ -284,7 +311,7 @@ impl<W: Write> UciEngine<W> {
         };
 
         let moves: Vec<&str> = tokens.collect();
-        self.engine.set_position(&fen, &moves).map_err(|e| e.0)
+        Ok(self.engine.set_position(&fen, &moves).map_err(|e| e.0)?)
     }
 
     /// Prints each non-blank line of `s` as `info string <line>`.
@@ -460,5 +487,84 @@ mod tests {
         );
         assert_eq!(code, 0);
         assert_eq!(out, "readyok\n");
+    }
+
+    /// The real network in the repo root, if present (tests needing it skip otherwise).
+    fn default_net() -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(crate::nnue::network::EVAL_FILE_DEFAULT_NAME);
+        path.exists().then_some(path).or_else(|| {
+            eprintln!("skipping: network file not found");
+            None
+        })
+    }
+
+    #[test]
+    fn missing_network_terminates_go_and_perft() {
+        for go in ["go perft 1", "go depth 1"] {
+            let (out, code) = run_script(&format!(
+                "setoption name EvalFile value missing.nnue\n{go}\nisready\n"
+            ));
+            assert_eq!(code, 1, "{go}");
+            assert!(out.contains(
+                "info string ERROR: The network file missing.nnue was not loaded successfully.\n"
+            ));
+            assert!(
+                out.ends_with("info string ERROR: The engine will be terminated now.\n"),
+                "{go}: {out}"
+            );
+            assert!(!out.contains("CRITICAL ERROR") && !out.contains("readyok"));
+        }
+    }
+
+    #[test]
+    fn perft_reports_network_first() {
+        if default_net().is_none() {
+            return;
+        }
+        let (out, _) = run_script("go perft 1\n");
+        assert!(out.starts_with(
+            "info string Using 1 thread\n\
+             info string NNUE evaluation using nn-1a298aa575a0.nnue (109MiB, (86896, 1024, 32, 32, 1))\n\
+             info string Network replica 1: Local memory.\n"
+        ));
+    }
+
+    #[test]
+    fn eval_file_switching_and_export() {
+        let Some(net) = default_net() else { return };
+        let dir = std::env::temp_dir().join(format!("restockfish-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("linked.nnue");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&net, &link).unwrap();
+        let exported = dir.join("exported.nnue");
+        let link_s = link.display();
+        let exported_s = exported.display();
+
+        let (out, code) = run_script(&format!(
+            "setoption name EvalFile value {link_s}\neval\nexport_net\nexport_net {exported_s}\n"
+        ));
+        assert_eq!(code, 0);
+        assert!(out.contains(&format!(
+            "info string NNUE evaluation using {link_s} (109MiB"
+        )));
+        assert!(out.contains("Failed to export a net. A non-embedded net can only be saved if the filename is specified\n"));
+        assert!(out.contains(&format!("Network saved successfully to {exported_s}\n")));
+        assert!(
+            std::fs::read(&exported).unwrap() == std::fs::read(&net).unwrap(),
+            "export is byte-identical"
+        );
+
+        // As in C++, a failed EvalFile load keeps the previous network loaded.
+        let (out, _) = run_script(&format!(
+            "setoption name EvalFile value {link_s}\nsetoption name EvalFile value missing.nnue\nexport_net\n"
+        ));
+        assert_eq!(
+            out,
+            "Failed to export a net. A non-embedded net can only be saved if the filename is specified\n"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
