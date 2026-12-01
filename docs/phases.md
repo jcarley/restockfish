@@ -8,7 +8,7 @@ reference source is at `/Users/jcarley/Downloads/stockfish/src`.
 | Order | Phase | Size | Status |
 |---|---|---|---|
 | 1st | 2. Embedding the network in the binary | small | ✅ Complete |
-| 2nd | 5. Deferred tidy-ups | small to medium | Not started |
+| 2nd | 5. Deferred tidy-ups | small to medium | ✅ Complete |
 | 3rd | 1. Syzygy endgame tablebases | large | Not started |
 | 4th | 4. Remaining options and small features | small | Not started |
 | 5th | 3. Hand-written vector code for the network (SIMD) | medium to large | Not started |
@@ -105,3 +105,15 @@ Small to medium. No behaviour change.
 - Integer types.
 - Formatting via `Display` instead of ad-hoc string building.
 - Cleanup in `movegen` and `main`.
+
+**Outcome:**
+- **Done:** one macro for the repeated `index()`/`iter()` code; a bit-operator
+  macro shared by `CastlingRights` and `Bitboard`; `FusedIterator` for bitboard
+  iteration; `Display`-based move and square notation, with each PV line written
+  into one buffer.
+- **Already fixed by earlier phases:** the `movegen` duplication, the `main.rs`
+  argument parsing, and the attack-table builder recomputing empty-board attacks.
+  An uninitialized `MoveList` buffer was measured as no gain.
+- **Dropped on purpose:** unsigned piece counts (the counts feed C++-style signed
+  arithmetic, so it would add casts rather than remove them) and replacing `any()`
+  with `!is_empty()` (both read clearly; `any()` mirrors C++'s bool conversion).
